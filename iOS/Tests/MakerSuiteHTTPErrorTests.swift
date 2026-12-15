@@ -165,6 +165,18 @@ final class MakerSuiteHTTPErrorTests: XCTestCase {
         XCTAssertNil(failure.modelCooldown(for: "gemini-test"))
     }
 
+    func testOAuthUnauthorizedClientRejectsAs400WithoutRequiringLogin() {
+        let raw = ")]}'\n[,[16,\"OAuth error: unauthorized_client.\",[[\"type.googleapis.com/google.internal.alkali.applications.makersuite.v1.AiStudioErrorDetails\",[null,[]]]]]]"
+        let failure = MakerSuiteHTTPError(statusCode: 401, rawBody: raw)
+        XCTAssertEqual(failure.kind, .invalidArgument)
+        XCTAssertEqual(
+            MakerSuiteRetryAction(failure: failure, hasOutput: false, authRefreshUsed: false, retriesRemaining: 2),
+            .rejectRequest
+        )
+        XCTAssertEqual(MakerSuiteClient.UpstreamError.httpError(failure).statusCode, 400)
+        XCTAssertNil(failure.modelCooldown(for: "gemini-4-hydrogen"))
+    }
+
     func testLoginRequirementSurvivesSavingTheAccountWithoutDroppingItsCookies() throws {
         var session = StoredSession()
         session.cookies = [AuthCookieRecord(name: "SAPISID", value: "test-cookie")]
@@ -257,6 +269,18 @@ final class MakerSuiteHTTPErrorTests: XCTestCase {
         let upstreamRateLimit = MakerSuiteHTTPError(statusCode: 429, rawBody: "Rate limit exceeded")
         XCTAssertNil(MakerSuiteClient.UpstreamError.httpError(upstreamRateLimit).retryAfterSeconds)
         XCTAssertNil(MakerSuiteClient.UpstreamError.serviceNotRunning.retryAfterSeconds)
+    }
+
+    func testCooldownMessageUsesReadableDurationAndPreservesRetryAfter() {
+        for (seconds, duration) in [
+            (1, "1 秒"), (59, "59 秒"), (60, "1 分钟"), (90, "1 分钟 30 秒"),
+            (3_599, "59 分钟 59 秒"), (3_600, "1 小时"), (3_601, "1 小时 1 分钟"),
+            (7_199, "2 小时"), (38_880, "10 小时 48 分钟")
+        ] {
+            let error = MakerSuiteClient.UpstreamError.allCooldown(retryAfterSeconds: seconds)
+            XCTAssertTrue(error.localizedDescription.contains("请在 \(duration)后重试"), "\(seconds) 秒")
+            XCTAssertEqual(error.retryAfterSeconds, seconds)
+        }
     }
 
     func testDecodesConfigWithoutRetrySettings() throws {

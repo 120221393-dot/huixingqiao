@@ -823,7 +823,6 @@ internal fun LoginScreen(runtime: BridgeRuntime, nav: BridgeNavigation, page: Pa
         browser.updateLoginStatus()
         onPauseOrDispose {}
     }
-    BackHandler(enabled = open) { if (!nav.pageBusy && !browser.goBack()) nav.back() }
     Column(Modifier.fillMaxSize().imePadding()) {
         Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
             Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {

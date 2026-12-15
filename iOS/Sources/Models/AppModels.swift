@@ -497,7 +497,7 @@ struct AccountProfile: Identifiable, Codable, Equatable, Sendable {
         let tier = session.accountTier
         if tier == .unknown { return true }
         switch upstreamModel {
-        case "gemini-4-argon", "gemini-4-neon", "gemini-3.1-pro-preview":
+        case "gemini-4-neon", "gemini-3.1-pro-preview":
             return tier == .pro || tier == .ultra
         case "gemini-4-carbon":
             return tier == .ultra
@@ -616,7 +616,6 @@ enum PlaygroundModelCatalog {
         BaseSpec(displayModel: "pg-gemini-3.5-flash-lite", upstreamModel: "gemini-3.5-flash-lite", baseModelID: 3005),
         BaseSpec(displayModel: "pg-gemini-3.6-flash", upstreamModel: "gemini-3.6-flash", baseModelID: 3006),
         BaseSpec(displayModel: "pg-gemini-3.8-flash", upstreamModel: "gemini-3.8-flash", baseModelID: 3008),
-        BaseSpec(displayModel: "pg-gemini-4-argon", upstreamModel: "gemini-4-argon", baseModelID: 3009),
         BaseSpec(displayModel: "pg-gemini-4-carbon", upstreamModel: "gemini-4-carbon", baseModelID: 3010),
         BaseSpec(displayModel: "pg-gemini-4-hydrogen", upstreamModel: "gemini-4-hydrogen", baseModelID: 3011),
         BaseSpec(displayModel: "pg-gemini-4-neon", upstreamModel: "gemini-4-neon", baseModelID: 3012)
@@ -787,7 +786,7 @@ enum PlaygroundModelCatalog {
 
     private static func fallbackContinuationLimits(for model: String) -> (defaultLimit: Int64, totalLimit: Int64)? {
         switch model {
-        case "gemini-4-carbon", "gemini-4-argon": return (32_768, 1_048_576)
+        case "gemini-4-carbon": return (32_768, 1_048_576)
         case "gemini-4-neon", "gemini-4-hydrogen": return (65_536, 1_048_576)
         default: return nil
         }
@@ -797,7 +796,7 @@ enum PlaygroundModelCatalog {
         var out: [String] = []
         for spec in baseModels {
             switch spec.upstreamModel {
-            case "gemini-4-argon", "gemini-4-neon", "gemini-3.1-pro-preview":
+            case "gemini-4-neon", "gemini-3.1-pro-preview":
                 if tier != .unknown && tier != .pro && tier != .ultra { continue }
             case "gemini-4-carbon":
                 if tier != .unknown && tier != .ultra { continue }

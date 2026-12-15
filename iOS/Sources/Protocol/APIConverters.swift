@@ -336,6 +336,7 @@ enum APIConverters {
         guard let contents = root["contents"]?.arrayValue, !contents.isEmpty else {
             throw ConversionError.invalidPayload("contents must be a non-empty array")
         }
+        try validateGeminiMedia(contents: contents, systemInstruction: root["systemInstruction"])
 
         var genConfig = root["generationConfig"]?.objectValue ?? [:]
         genConfig.removeValue(forKey: "presencePenalty")
@@ -402,7 +403,7 @@ enum APIConverters {
                 }
                 if fnName.isEmpty { fnName = "tool" }
 
-                let (responseVal, mediaParts) = normalizeOpenAIToolResult(msg["content"])
+                let (responseVal, mediaParts) = try normalizeOpenAIToolResult(msg["content"])
                 var fr: [String: JSONValue] = [
                     "name": .string(fnName),
                     "response": responseVal
@@ -431,7 +432,7 @@ enum APIConverters {
                 continue
             }
 
-            var parts = openAIContentToGeminiParts(msg["content"])
+            var parts = try openAIContentToGeminiParts(msg["content"])
             if let toolCalls = msg["tool_calls"]?.arrayValue {
                 for tc in toolCalls {
                     let fnName = (tc["function"]?["name"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1030,7 +1031,50 @@ enum APIConverters {
         return ""
     }
 
-    private static func openAIContentToGeminiParts(_ content: JSONValue?) -> [JSONValue] {
+    private static let unsupportedFileURIMessage = "不支持通过 file_data 传入外部链接或文件 URI，请改用 inline_data（Base64）传入"
+
+    private static func isSupportedFileURI(_ raw: String?) -> Bool {
+        let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(), (scheme == "https" || scheme == "http"),
+              components.user == nil, components.password == nil,
+              let host = components.host?.lowercased() else {
+            return false
+        }
+        switch host {
+        case "youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be":
+            return !components.path.isEmpty && components.path != "/"
+        default:
+            return false
+        }
+    }
+
+    private static func validateGeminiParts(_ parts: [JSONValue]) throws {
+        for part in parts {
+            if let fileField = part["fileData"], !fileField.isNull {
+                guard let fileObj = fileField.objectValue,
+                      isSupportedFileURI(fileObj["fileUri"]?.stringValue) else {
+                    throw ConversionError.invalidPayload(unsupportedFileURIMessage)
+                }
+            }
+            if let nested = part["functionResponse"]?["parts"]?.arrayValue, !nested.isEmpty {
+                try validateGeminiParts(nested)
+            }
+        }
+    }
+
+    private static func validateGeminiMedia(contents: [JSONValue], systemInstruction: JSONValue?) throws {
+        for content in contents {
+            if let parts = content["parts"]?.arrayValue {
+                try validateGeminiParts(parts)
+            }
+        }
+        if let sysParts = systemInstruction?["parts"]?.arrayValue {
+            try validateGeminiParts(sysParts)
+        }
+    }
+
+    private static func openAIContentToGeminiParts(_ content: JSONValue?) throws -> [JSONValue] {
         guard let content else { return [] }
         if let s = content.stringValue {
             return s.isEmpty ? [] : [.object(["text": .string(s)])]
@@ -1039,11 +1083,13 @@ enum APIConverters {
             var parts: [JSONValue] = []
             for item in arr {
                 let type = item["type"]?.stringValue ?? ""
-                if type == "text", let t = item["text"]?.stringValue, !t.isEmpty {
+                if (type == "text" || type == "input_text"), let t = item["text"]?.stringValue, !t.isEmpty {
                     parts.append(.object(["text": .string(t)]))
-                } else if type == "image_url",
-                          let url = item["image_url"]?["url"]?.stringValue ?? item["image_url"]?.stringValue,
-                          let parsed = parseDataURI(url) {
+                } else if type == "image_url" || type == "input_image" {
+                    guard let url = item["image_url"]?["url"]?.stringValue ?? item["image_url"]?.stringValue,
+                          let parsed = parseDataURI(url) else {
+                        throw ConversionError.invalidPayload("请使用 Base64 data URL 传入图片")
+                    }
                     parts.append(.object([
                         "inlineData": .object([
                             "mimeType": .string(parsed.mimeType),
@@ -1292,7 +1338,7 @@ enum APIConverters {
         return .object(usage)
     }
 
-    private static func normalizeOpenAIToolResult(_ content: JSONValue?) -> (JSONValue, [JSONValue]) {
+    private static func normalizeOpenAIToolResult(_ content: JSONValue?) throws -> (JSONValue, [JSONValue]) {
         guard let content, !content.isNull else {
             return (.object(["result": .string("")]), [])
         }
@@ -1301,11 +1347,13 @@ enum APIConverters {
             var images: [JSONValue] = []
             for item in arr {
                 let t = item["type"]?.stringValue ?? ""
-                if t == "text", let txt = item["text"]?.stringValue {
+                if (t == "text" || t == "input_text"), let txt = item["text"]?.stringValue {
                     texts.append(txt)
-                } else if t == "image_url",
-                          let url = item["image_url"]?["url"]?.stringValue ?? item["image_url"]?.stringValue,
-                          let parsed = parseDataURI(url) {
+                } else if t == "image_url" || t == "input_image" {
+                    guard let url = item["image_url"]?["url"]?.stringValue ?? item["image_url"]?.stringValue,
+                          let parsed = parseDataURI(url) else {
+                        throw ConversionError.invalidPayload("请使用 Base64 data URL 传入图片")
+                    }
                     images.append(.object([
                         "inlineData": .object(["mimeType": .string(parsed.mimeType), "data": .string(parsed.base64)])
                     ]))

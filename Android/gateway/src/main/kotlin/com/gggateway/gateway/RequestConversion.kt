@@ -3,6 +3,8 @@ package com.gggateway.gateway
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import java.util.Locale
 import java.util.UUID
 
 internal class ThoughtSignatures {
@@ -27,6 +29,9 @@ internal class ThoughtSignatures {
 }
 
 internal object RequestConversion {
+    private const val UNSUPPORTED_FILE_URI_MESSAGE =
+        "不支持通过 file_data 传入外部链接或文件 URI，请改用 inline_data（Base64）传入"
+
     fun gemini(protocol: ApiProtocol, raw: JsonObject, spec: ModelSpec, signatures: ThoughtSignatures): JsonObject {
         val converted = when (protocol) {
             ApiProtocol.GEMINI -> normalize(raw, GeminiContext.REQUEST)
@@ -34,6 +39,9 @@ internal object RequestConversion {
         }
         val contents = converted["contents"].items
         if (contents.isEmpty()) throw GatewayFailure(400, "No valid conversation messages found")
+        if (protocol == ApiProtocol.GEMINI) {
+            validateGeminiMedia(contents, converted["systemInstruction"])
+        }
         val config = converted["generationConfig"].fields.toMutableMap()
         config.remove("presencePenalty")
         config.remove("frequencyPenalty")
@@ -144,8 +152,9 @@ internal object RequestConversion {
         if (simple != null) return listOf(text(simple)).takeUnless { simple.isEmpty() }.orEmpty()
         return content.items.mapNotNull { block ->
             when (block["type"].text) {
-                "text" -> block["text"].text?.takeIf(String::isNotEmpty)?.let(::text)
-                "image_url" -> dataUri(block["image_url"]["url"].text ?: block["image_url"].text)
+                "text", "input_text" -> block["text"].text?.takeIf(String::isNotEmpty)?.let(::text)
+                "image_url", "input_image" -> dataUri(block["image_url"]["url"].text ?: block["image_url"].text)
+                    ?: throw GatewayFailure(400, "请使用 Base64 data URL 传入图片")
                 "input_audio" -> {
                     val audio = block["input_audio"]
                     val data = audio["data"].text?.trim()?.takeIf(String::isNotEmpty) ?: return@mapNotNull null
@@ -153,6 +162,41 @@ internal object RequestConversion {
                 }
                 else -> null
             }
+        }
+    }
+
+    private fun isSupportedFileUri(raw: String?): Boolean {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return false
+        val parsed = trimmed.toHttpUrlOrNull() ?: return false
+        if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) return false
+        return when (parsed.host.lowercase(Locale.ROOT)) {
+            "youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be" ->
+                parsed.encodedPath.isNotEmpty() && parsed.encodedPath != "/"
+            else -> false
+        }
+    }
+
+    private fun validateGeminiParts(parts: List<JsonElement>) {
+        for (part in parts) {
+            if (part["fileData"].present != null) {
+                val fileObj = part["fileData"] as? JsonObject
+                    ?: throw GatewayFailure(400, UNSUPPORTED_FILE_URI_MESSAGE)
+                if (!isSupportedFileUri(fileObj["fileUri"].text)) {
+                    throw GatewayFailure(400, UNSUPPORTED_FILE_URI_MESSAGE)
+                }
+            }
+            val nested = part["functionResponse"]["parts"].items
+            if (nested.isNotEmpty()) validateGeminiParts(nested)
+        }
+    }
+
+    private fun validateGeminiMedia(contents: List<JsonElement>, systemInstruction: JsonElement?) {
+        for (content in contents) {
+            validateGeminiParts(content["parts"].items)
+        }
+        if (systemInstruction != null) {
+            validateGeminiParts(systemInstruction["parts"].items)
         }
     }
 

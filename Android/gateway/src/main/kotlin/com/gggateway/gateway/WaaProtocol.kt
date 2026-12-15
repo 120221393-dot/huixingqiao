@@ -1,6 +1,7 @@
 package com.gggateway.gateway
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -916,8 +917,30 @@ class WaaNetworkClient(
         timeoutSeconds: Long,
         maxBytes: Int,
     ): Triple<Int, okhttp3.Headers, ByteArray> {
-        val scoped = client.newBuilder().callTimeout(timeoutSeconds, TimeUnit.SECONDS).build()
-        val call = scoped.newCall(request)
+        val diagnostics = currentCoroutineContext()[UpstreamDiagnostics]
+        val endpoint = when (request.url.toString()) {
+            loggingContextUrl -> "GetLoggingContext"
+            acceptTermsUrl -> "AcceptTerms"
+            createUrl -> "Waa/Create"
+            else -> if (request.url.encodedPath.startsWith("/js/bg/")) "WAAInterpreter" else "AIStudioPage"
+        }
+        val timing = UpstreamTimings()
+        val scoped = client.newBuilder().callTimeout(timeoutSeconds, TimeUnit.SECONDS).apply {
+            if (diagnostics != null) eventListener(timing)
+        }.build()
+        diagnostics?.begin(endpoint, timing)
+        return try {
+            readResponse(scoped.newCall(request), maxBytes)
+        } catch (error: IOException) {
+            if (currentCoroutineContext().isActive) diagnostics?.failure(endpoint, timing, error)
+            throw error
+        } finally {
+            // The outer signing deadline reports the interrupted stage when it cancels this call.
+            if (currentCoroutineContext().isActive) diagnostics?.end(timing)
+        }
+    }
+
+    private suspend fun readResponse(call: Call, maxBytes: Int): Triple<Int, okhttp3.Headers, ByteArray> {
         val response = suspendCancellableCoroutine<Response> { continuation ->
             continuation.invokeOnCancellation { cancelCallOffMain(call) }
             call.enqueue(object : Callback {

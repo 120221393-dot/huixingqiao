@@ -22,10 +22,8 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.Call
 import okhttp3.Callback
-import okhttp3.Connection
 import okhttp3.ConnectionPool
 import okhttp3.CookieJar
-import okhttp3.EventListener
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -59,13 +57,16 @@ class PlaygroundClient(
         .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
         .connectTimeout(15, TimeUnit.SECONDS).writeTimeout(300, TimeUnit.SECONDS).readTimeout(1_800, TimeUnit.SECONDS)
         .callTimeout(1_800, TimeUnit.SECONDS).pingInterval(30, TimeUnit.SECONDS)
-        .eventListener(object : EventListener() {
-            override fun connectionReleased(call: Call, connection: Connection) {
-                if (!enabled || state.snapshot.regionPause != null || active[call]?.transportFailed == true) {
-                    connectionPool.evictAll()
-                }
-            }
-        }).build()
+        .eventListenerFactory { call ->
+            call.request().tag(UpstreamTimings::class.java) ?: UpstreamTimings(::onConnectionReleased)
+        }.build()
+
+    private fun onConnectionReleased(call: Call) {
+        if (!enabled || state.snapshot.regionPause != null || active[call]?.transportFailed == true) {
+            connectionPool.evictAll()
+        }
+    }
+
     internal val metadataClient = http.newBuilder()
         .writeTimeout(12, TimeUnit.SECONDS)
         .readTimeout(12, TimeUnit.SECONDS)
@@ -128,8 +129,18 @@ class PlaygroundClient(
         try {
             val session = signer.material(account)
             val tier = fetchAccountTier(account, session, allowDisabled = allowDisabled)
-            if (tier != AccountTier.UNKNOWN) state.updateAccount(id, account.revision) {
-                if ((allowDisabled || it.enabled) && !signer.isEditing(id)) it.copy(tier = tier, loginRequired = false) else it
+            if (tier != AccountTier.UNKNOWN) {
+                var updated = false
+                state.updateAccount(id, account.revision) {
+                    if ((allowDisabled || it.enabled) && !signer.isEditing(id)) {
+                        updated = true
+                        it.copy(tier = tier, loginRequired = false)
+                    } else {
+                        updated = false
+                        it
+                    }
+                }
+                if (updated) logs.log("Upstream", "[${account.label}] 检测到等级：${tier.label}")
             }
             val models = Catalog.parse(control(account, session, "ListModels", allowDisabled = allowDisabled))
             state.updateAccount(id, account.revision) {
@@ -189,9 +200,16 @@ class PlaygroundClient(
         requireEnabled: Boolean = true,
     ): AccountTier = try {
         val result = control(account, session, "GetAiStudioBenefitTier", allowDisabled = allowDisabled, requireEnabled = requireEnabled)
-        AccountTier.parseBenefitTier(result)
+        AccountTier.parseBenefitTier(result).also { tier ->
+            if (tier == AccountTier.UNKNOWN) {
+                val diagnostics = currentCoroutineContext()[UpstreamDiagnostics] ?: UpstreamDiagnostics(logs, account.id)
+                diagnostics.warn("GetAiStudioBenefitTier 返回了无法识别的账号等级，沿用已有等级")
+            }
+        }
     } catch (error: UpstreamFailure) {
         if (error.kind == UpstreamFailureKind.VERIFICATION) throw error
+        val diagnostics = currentCoroutineContext()[UpstreamDiagnostics] ?: UpstreamDiagnostics(logs, account.id)
+        diagnostics.warn("GetAiStudioBenefitTier 返回 HTTP " + error.status + "，沿用已有等级")
         AccountTier.UNKNOWN
     } catch (error: Exception) {
         if (error is CancellationException || error is RegionPaused) throw error
@@ -203,9 +221,17 @@ class PlaygroundClient(
         if (current.tier != AccountTier.UNKNOWN) return
         val tier = fetchAccountTier(account, session)
         if (tier != AccountTier.UNKNOWN) {
+            var updated = false
             state.updateAccount(account.id, account.revision) {
-                if (it.enabled && !signer.isEditing(account.id)) it.copy(tier = tier, loginRequired = false) else it
+                if (it.enabled && !signer.isEditing(account.id)) {
+                    updated = true
+                    it.copy(tier = tier, loginRequired = false)
+                } else {
+                    updated = false
+                    it
+                }
             }
+            if (updated) logs.log("Upstream", "[${account.label}] 检测到等级：${tier.label}")
         }
     }
 
@@ -250,7 +276,7 @@ class PlaygroundClient(
         val now = System.currentTimeMillis()
         val snapshotAccounts = state.snapshot.accounts
         val unsupported = snapshotAccounts.filterNot(signer::supportsAccount).mapTo(HashSet()) { it.id }
-        val catalogEntry = catalog.entries.firstOrNull { it.model.name == model }
+        val catalogEntry = catalog.requestEntry(model)
         fun skipReason(account: Account, at: Long): String? = when {
             !account.enabled -> "已停用"
             !account.signedIn -> "未登录"
@@ -259,14 +285,14 @@ class PlaygroundClient(
             account.id in unsupported || !signer.supportsAccount(account) -> "当前 WebView 不支持"
             account.verification != null -> "需要验证"
             else -> account.cooldown(model, at)?.let { "$model 冷却至 ${formatCooldownTime(it.until, at)}" }
-                ?: if (!catalogEntry.accepts(account, catalog.usesDefaults)) "不支持 $model" else null
+                ?: if (!catalogEntry.acceptsRequest(account, catalog.usesDefaults)) "不支持 $model" else null
         }
         for (acc in snapshotAccounts) {
             skipReason(acc, now)?.let { trace.skipped(acc.label, it) }
         }
         val candidates = state.candidates(catalog, model, now = now, excluding = { it in unsupported || signer.isEditing(it) })
         fun eligible(account: Account): Boolean = currentAccount(account)?.let {
-            it.available && it.cooldown(model) == null && catalogEntry.accepts(it, catalog.usesDefaults)
+            it.available && it.cooldown(model) == null && catalogEntry.acceptsRequest(it, catalog.usesDefaults)
         } == true
         if (candidates.isEmpty()) throw unavailable(catalog, catalogEntry, model)
         val digest = WireEncoder.contentDigest(wire)
@@ -280,6 +306,7 @@ class PlaygroundClient(
                 continue
             }
             trace.select(account, settings.routing)
+            val diagnostics = UpstreamDiagnostics(logs, account.id, trace.record.id)
             val continuation = OutputContinuation.create(spec.model, wire)
             var responseId: String? = null
             var cachedProof: String? = null
@@ -302,9 +329,12 @@ class PlaygroundClient(
                         cachedProof!!
                     } else {
                         val begin = System.nanoTime()
-                        val signed = signer.sign(account, digest, reload, promptSample)
-                        trace.signed((System.nanoTime() - begin) / 1_000_000L)
-                        resolveTierIfUnknown(account, signed.session)
+                        val signed = withContext(diagnostics) {
+                            val result = signer.sign(account, digest, reload, promptSample)
+                            trace.signed((System.nanoTime() - begin) / 1_000_000L)
+                            resolveTierIfUnknown(account, result.session)
+                            result
+                        }
                         cachedProof = signed.proof
                         signed.proof
                     }
@@ -325,7 +355,7 @@ class PlaygroundClient(
                                 "发起第 $attempt 次上游请求 account=[${account.label}] model=$model proofLen=${proof.length} sampleLen=${promptSample.length}",
                                 LogLevel.DEBUG,
                             )
-                            exchange(account, material, "GenerateContent", body.toString(), http, { eligible(account) }) { call, response ->
+                            exchange(account, material, "GenerateContent", body.toString(), http, { eligible(account) }, diagnostics = diagnostics) { call, response ->
                                 if (!response.isSuccessful) {
                                     val error = response.body?.byteStream()?.use { readBounded(it, 1024 * 1024) }.orEmpty()
                                     raw?.append(error)
@@ -406,9 +436,13 @@ class PlaygroundClient(
                     last = failure
                     logs.log("Upstream", "[${account.label}] HTTP ${failure.status} ${failure.message}", LogLevel.WARN)
                     val isTransient404 = failure is UpstreamFailure && failure.status == 404 && failure.kind == UpstreamFailureKind.HIGH_DEMAND
+                    if (failure is UpstreamFailure && failure.kind == UpstreamFailureKind.INVALID_REQUEST) {
+                        throw GatewayFailure(400, failure.message.orEmpty(), "INVALID_ARGUMENT")
+                    }
                     if (failure.status == 400 || (failure.status == 404 && !isTransient404)) throw failure
-                    val authenticationFailure = failure.status == 401 || failure is AuthRequiredFailure ||
-                        (failure is UpstreamFailure && failure.kind == UpstreamFailureKind.AUTH)
+                    val authenticationFailure = failure is AuthRequiredFailure ||
+                        (failure is UpstreamFailure && failure.kind == UpstreamFailureKind.AUTH) ||
+                        (failure.status == 401 && failure !is UpstreamFailure)
                     if (!roundProduced && !refreshed && authenticationFailure) {
                         refreshed = true
                         reload = true
@@ -445,7 +479,9 @@ class PlaygroundClient(
                         failure is UpstreamFailure && failure.kind == UpstreamFailureKind.VERIFICATION -> failure.message
                         else -> null
                     }
-                    val marksLoginRequired = (failure.status == 401 || failure is AuthRequiredFailure) && refreshed
+                    val marksLoginRequired = (failure is AuthRequiredFailure ||
+                        (failure is UpstreamFailure && failure.status == 401 && failure.kind == UpstreamFailureKind.AUTH) ||
+                        (failure.status == 401 && failure !is UpstreamFailure)) && refreshed
                     val durableStateChanged = marksLoginRequired || newVerification != null || newCooldown != null
                     var appliedCooldownUntil: Long? = null
                     state.updateAccount(account.id, account.revision, persist = durableStateChanged) { current ->
@@ -482,10 +518,10 @@ class PlaygroundClient(
         if (accounts.isEmpty() && configured.isNotEmpty()) {
             return GatewayFailure(503, "当前系统 WebView 无法读取已保存账号的登录状态，请重新登录或导入 Cookie。")
         }
-        val relevant = accounts.filter { entry.accepts(it, catalog.usesDefaults) }
+        val relevant = accounts.filter { entry.acceptsRequest(it, catalog.usesDefaults) }
         val usable = relevant.filterNot { signer.isEditing(it.id) }
         val retryAt = usable.filter { it.available }.mapNotNull { it.cooldown(model)?.until }.minOrNull()
-        if (retryAt != null) return GatewayFailure(429, "账号暂时受限，请稍后重试。", retryAfter = ceil((retryAt - System.currentTimeMillis()) / 1000.0).toLong().coerceAtLeast(1))
+        if (retryAt != null) return accountCooldownFailure(ceil((retryAt - System.currentTimeMillis()) / 1000.0).toLong())
         val required = entry?.model?.minimumTier.takeIf { relevant.isEmpty() && accounts.isNotEmpty() }
         if (required == AccountTier.UNKNOWN) return GatewayFailure(403, "暂时无法识别此模型的账号等级要求。")
         if (required != null) return GatewayFailure(403, "此模型需要 ${required.label} 账号。")
@@ -548,12 +584,14 @@ class PlaygroundClient(
 
     private suspend fun <T> exchange(account: Account, session: SessionMaterial, endpoint: String, wire: String,
         client: OkHttpClient, canUse: () -> Boolean = { true }, allowDisabled: Boolean = false,
-        requireEnabled: Boolean = true, process: suspend (Call, Response) -> T): T = withContext(Dispatchers.IO) {
+        requireEnabled: Boolean = true, diagnostics: UpstreamDiagnostics? = null, process: suspend (Call, Response) -> T): T = withContext(Dispatchers.IO) {
         ensureEnabled(requireEnabled)
         val latestAccount = currentAccount(account, allowDisabled) ?: throw AccountUnavailable()
         if (!canUse()) throw AccountUnavailable()
         val isGeneration = endpoint == "GenerateContent"
+        val timing = UpstreamTimings(::onConnectionReleased)
         val request = Request.Builder().url("$rpcBase/$endpoint")
+            .tag(UpstreamTimings::class.java, timing)
             .post(wire.toRequestBody("application/json+protobuf".toMediaType())).apply {
                 session.headers(accountTier = latestAccount.tier, includeTier = isGeneration)
                     .forEach { (key, value) -> header(key, value) }
@@ -583,6 +621,10 @@ class PlaygroundClient(
                 error !is GatewayFailure && error !is RegionPaused
             ) {
                 activeCall.transportFailed = true
+                if (error is IOException && enabled && state.snapshot.regionPause == null) {
+                    val context = diagnostics ?: currentCoroutineContext()[UpstreamDiagnostics] ?: UpstreamDiagnostics(logs, account.id)
+                    context.failure(endpoint, timing, error)
+                }
             }
             throw error
         } finally {

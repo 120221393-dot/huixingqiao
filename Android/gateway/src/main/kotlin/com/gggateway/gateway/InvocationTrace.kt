@@ -355,7 +355,8 @@ private val fragmentLimitNotice = TRUNCATION.trim()
 private val fragmentLimitNoticeBytes = fragmentLimitNotice.toByteArray().size
 
 internal fun writeCaptureJson(
-    json: JsonElement, write: (String) -> Unit, requestBody: Reader? = null, canWrite: () -> Boolean = { true },
+    json: JsonElement, write: (String) -> Unit, requestBody: Reader? = null,
+    wireBodies: List<JsonArray> = emptyList(), canWrite: () -> Boolean = { true },
 ) {
     fun escapedSlice(text: String) {
         val escaped = JsonPrimitive(text).toString()
@@ -393,6 +394,16 @@ internal fun writeCaptureJson(
         if (canWrite()) write("\"")
     }
 
+    var roundIndex = 0
+
+    // Encode the already redacted immutable wire directly into the outer JSON
+    // string. Large inline images stay shared with the request until this write.
+    fun quotedWire(wire: JsonArray) {
+        write("\"")
+        writeCaptureJson(wire, ::escapedSlice, canWrite = canWrite)
+        write("\"")
+    }
+
     fun emit(node: JsonElement, depth: Int) {
         if (!canWrite()) return
         if (depth >= 128) throw CaptureDepthExceeded()
@@ -404,8 +415,12 @@ internal fun writeCaptureJson(
                     if (index > 0) write(",")
                     quoted(entry.key)
                     write(":")
-                    if (depth == 0 && entry.key == "clientRequestBody" && requestBody != null) quoted(requestBody)
-                    else emit(entry.value, depth + 1)
+                    when {
+                        depth == 0 && entry.key == "clientRequestBody" && requestBody != null -> quoted(requestBody)
+                        depth == 0 && entry.key == "upstreamWireBody" && wireBodies.size == 1 -> quotedWire(wireBodies.single())
+                        depth == 2 && entry.key == "wireBody" && wireBodies.size > 1 -> quotedWire(wireBodies[roundIndex++])
+                        else -> emit(entry.value, depth + 1)
+                    }
                 }
                 write("}")
             }
@@ -487,36 +502,42 @@ internal fun capturedJson(json: JsonElement?): String =
     if (json == null) "" else CaptureBuffer().apply { appendJson(json) }.text()
 
 internal class RequestCapture(val headers: String) {
-    private data class SavedRound(val value: CaptureRound, val bytes: Int)
+    private data class SavedRound(val value: CaptureRound, val wire: JsonArray, val bytes: Int)
     private val rounds = ArrayDeque<SavedRound>()
-    private var previousBytes = 0
+    private var retainedResponseBytes = 0
     val clientRaw = CaptureBuffer()
     private val clientFragments = Fragments()
     private val upstreamFragments = Fragments()
     val clientChunks: List<String> get() = clientFragments.items
     val upstreamChunks: List<String> get() = upstreamFragments.items
     val lastRound: CaptureRound? get() = rounds.lastOrNull()?.value
+    val wireBodies: List<JsonArray> get() = rounds.map { it.wire }
     val allRounds: List<CaptureRound> get() = if (rounds.size > 1) rounds.map { it.value } else emptyList()
 
     fun round(number: Int, wire: JsonArray, raw: CaptureBuffer) {
         val redacted = wire.toMutableList()
         if (redacted.size > WireEncoder.PROOF) redacted[WireEncoder.PROOF] = requireNotNull(value("<redacted_signature>"))
         if (redacted.size > WireEncoder.CHECKPOINT) redacted[WireEncoder.CHECKPOINT] = requireNotNull(value("<redacted_continuation_token>"))
-        val requestWire = CaptureBuffer().apply { appendJson(JsonArray(redacted)) }
-        val response = raw.text()
         if (number == 1) {
             rounds.clear()
-            previousBytes = 0
+            retainedResponseBytes = 0
         } else if (rounds.lastOrNull()?.value?.number == number) {
-            rounds.removeLast()
-        } else {
-            previousBytes += rounds.lastOrNull()?.bytes ?: 0
+            retainedResponseBytes -= rounds.removeLast().bytes
         }
-        // Keep up to 512 KiB of earlier rounds, with room for both fields of the latest round.
-        while (rounds.size >= 16 || previousBytes > CAPTURE_FIELD_LIMIT && rounds.isNotEmpty()) {
-            previousBytes = (previousBytes - rounds.removeFirst().bytes).coerceAtLeast(0)
+        // Preserve the original request and the first continuations, plus the latest round.
+        if (rounds.size == 16) retainedResponseBytes -= rounds.removeLast().bytes
+        // Discard older response previews before dropping a request. Each wire
+        // reuses the same immutable parts, so a large image cannot evict other rounds.
+        for (i in rounds.indices) {
+            if (retainedResponseBytes + raw.size <= 4 * 1024 * 1024) break
+            val old = rounds[i]
+            if (old.bytes > 0) {
+                retainedResponseBytes -= old.bytes
+                rounds[i] = old.copy(value = old.value.copy(rawResponse = TRUNCATION), bytes = 0)
+            }
         }
-        rounds.addLast(SavedRound(CaptureRound(number, requestWire.text(), response), requestWire.size + raw.size))
+        rounds.addLast(SavedRound(CaptureRound(number, rawResponse = raw.text()), JsonArray(redacted), raw.size))
+        retainedResponseBytes += raw.size
     }
 
     fun clientChunk(payload: String, json: String) {

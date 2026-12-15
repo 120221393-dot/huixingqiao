@@ -58,6 +58,8 @@ import com.gggateway.gateway.WaaSessionChallenge
 import com.gggateway.gateway.WaaCookieBridge
 import com.gggateway.gateway.WaaFailure
 import com.gggateway.gateway.WaaInterpreterCache
+import com.gggateway.gateway.ScriptDiagnostics
+import com.gggateway.gateway.UpstreamDiagnostics
 import com.gggateway.gateway.WaaNetworkClient
 import com.gggateway.gateway.WaaProtocol
 import com.gggateway.gateway.WaaShellBridge
@@ -319,13 +321,13 @@ class AndroidSignerPool(
             page.operations.withLock {
                 checkUsable(account)
                 val result = when (page.mode) {
-                    SignerMode.WAA_BRIDGE -> withTimeoutOrNull(45_000) {
+                    SignerMode.WAA_BRIDGE -> page.withDeadline(45_000, "WAA 签名") {
                         page.signWaa(digest, promptSample, reload)
                     } ?: run {
                         removePage(page, GatewayFailure(502, "WAA 签名超时。"))
                         throw GatewayFailure(502, "WAA 签名超时。")
                     }
-                    SignerMode.FULL_PAGE -> withTimeoutOrNull(40_000) {
+                    SignerMode.FULL_PAGE -> page.withDeadline(40_000, "网页签名") {
                         page.sign(digest, reload)
                     } ?: run {
                         removePage(page, GatewayFailure(502, "网页签名超时。"))
@@ -409,13 +411,13 @@ class AndroidSignerPool(
             page.operations.withLock {
                 checkUsable(account)
                 val metadata = when (page.mode) {
-                    SignerMode.WAA_BRIDGE -> withTimeoutOrNull(40_000) { page.prepareWaaBridge(reload = true) }
+                    SignerMode.WAA_BRIDGE -> page.withDeadline(40_000, "WAA 桥接初始化") { page.prepareWaaBridge(reload = true) }
                         ?: run {
                             val error = GatewayFailure(502, "WAA 桥接初始化超时。")
                             removePage(page, error)
                             throw error
                         }
-                    SignerMode.FULL_PAGE -> withTimeoutOrNull(33_000) { page.bootstrap(reload = true) }
+                    SignerMode.FULL_PAGE -> page.withDeadline(33_000, "网页连接") { page.bootstrap(reload = true) }
                         ?: run {
                             val error = GatewayFailure(502, "网页连接超时。")
                             removePage(page, error)
@@ -736,6 +738,8 @@ class AndroidSignerPool(
         account.id
     }
 
+    internal fun loginPage(id: String): SignerPage? = loginDrafts[id]?.page?.takeIf { it.alive }
+
     suspend fun cancelLogin(id: String) = onMain {
         val draft = loginDrafts.remove(id) ?: return@onMain
         draft.activeExport?.cancel()
@@ -1021,6 +1025,7 @@ class AndroidSignerPool(
         val detectedTier: AccountTier = AccountTier.UNKNOWN,
     )
     private class PageChanged(val from: Long) : Exception("网页已跳转")
+    private class ScriptCallFailure(message: String) : GatewayFailure(502, message)
     private class RendererGone : GatewayFailure(502, "账号网页的渲染进程已退出。")
     private data class Navigation(
         val id: Long = 0,
@@ -1112,7 +1117,9 @@ class AndroidSignerPool(
                         val callback = waiting.remove(data.optString("requestId")) ?: return@addWebMessageListener
                         val result = data.optJSONObject("result")
                         if (result != null) callback.complete(result)
-                        else callback.completeExceptionally(GatewayFailure(502, data.optString("error", "页面签名失败。")))
+                        else callback.completeExceptionally(ScriptCallFailure(ScriptDiagnostics.describe(
+                            data.optString("error"), data.optString("name"), data.optInt("line"), data.optInt("column"),
+                        )))
                     }
                 }
                 if (pageHook) {
@@ -1180,6 +1187,40 @@ class AndroidSignerPool(
             }
         }
 
+        private var activeDiagnostics: UpstreamDiagnostics? = null
+
+        private fun appState(): String = when ((app as? BridgeApplication)?.startedActivities) {
+            null -> "unknown"
+            0 -> "background"
+            else -> "active"
+        }
+
+        private fun elapsed(start: Long) = (System.nanoTime() - start) / 1_000_000L
+
+        private fun appTransition(initial: String): String {
+            val current = appState()
+            return if (initial == current) initial else "$initial→$current"
+        }
+
+        // All operations on a page are serialized by operations.withLock.
+        suspend fun <T : Any> withDeadline(timeoutMs: Long, name: String, work: suspend () -> T): T? {
+            val diagnostics = currentCoroutineContext()[UpstreamDiagnostics] ?: UpstreamDiagnostics(logs, account.id)
+            val initial = appState()
+            val started = System.nanoTime()
+            activeDiagnostics = diagnostics
+            diagnostics.step(name)
+            try {
+                return withContext(diagnostics) {
+                    withTimeoutOrNull(timeoutMs) { work() } ?: run {
+                        diagnostics.timeout("$name 总等待超时", elapsed(started), appTransition(initial))
+                        null
+                    }
+                }
+            } finally {
+                activeDiagnostics = null
+            }
+        }
+
         suspend fun signWaa(digest: String, promptSample: String, reload: Boolean): String {
             val expired = waaExpiresAt <= System.currentTimeMillis()
             if (reload) {
@@ -1214,15 +1255,24 @@ class AndroidSignerPool(
             var refreshMaterial: Pair<String, String>? = null
             val currentDigest = waaScriptDigest
             if (!reload && waaShellLoaded && signed && currentDigest != null) {
-                val prev = runCatching {
+                val started = System.nanoTime()
+                val initial = appState()
+                val prev = try {
                     withTimeoutOrNull(15_000) { snapshotWaa(digest = "", promptSample = "", allowUnbound = true) }
-                }.getOrNull()
+                        .also { if (it == null) activeDiagnostics?.timeout("WAA 续签快照等待超时", elapsed(started), appTransition(initial)) }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    activeDiagnostics?.warn("WAA 续签快照失败，回退全量拉取 Challenge（" + error.javaClass.simpleName + "）")
+                    null
+                }
                 if (!prev.isNullOrEmpty()) {
                     refreshMaterial = currentDigest to prev
                 }
             }
 
             if (reload || !waaShellLoaded || navigation.value.failed) {
+                activeDiagnostics?.step("加载 WAA 空壳")
                 load()
                 val document = withTimeoutOrNull(12_000) { navigation.first { it.ready != null || !alive } }
                     ?: throw GatewayFailure(502, "WAA 空壳加载超时。")
@@ -1410,7 +1460,7 @@ class AndroidSignerPool(
                 bytecode = challenge.bytecode,
                 flags = flags,
             )
-            withTimeoutOrNull(20_000) { call(initExpr) } ?: throw GatewayFailure(502, "WAA VM 初始化超时。")
+            call(initExpr, "WAA VM 初始化", 20_000)
             checkUsable(account)
             requireOpen()
 
@@ -1425,9 +1475,8 @@ class AndroidSignerPool(
 
         private suspend fun snapshotWaa(digest: String, promptSample: String, allowUnbound: Boolean = false): String {
             checkUsable(account)
-            val result = withTimeoutOrNull(20_000) {
-                call(WaaShellBridge.snapshotExpression(digest, promptSample))
-            } ?: throw GatewayFailure(502, "WAA snapshot 计算超时。")
+            val step = if (allowUnbound) "WAA 续签快照计算" else "WAA 签名计算"
+            val result = call(WaaShellBridge.snapshotExpression(digest, promptSample), step, 20_000)
             checkUsable(account)
             requireOpen()
             val proof = result.optString("proof")
@@ -1492,7 +1541,7 @@ class AndroidSignerPool(
             suspend fun signDocument(forceReload: Boolean): String {
                 val result = onReadyDocument(forceReload) {
                     if (forceReload || !signed) initializeDocument(forceReload)
-                    call("await window.__ggSignerBridge.signDigest(${JSONObject.quote(digest)})")
+                    call("await window.__ggSignerBridge.signDigest(${JSONObject.quote(digest)})", "网页签名计算")
                 }
                 val proof = result.optString("proof").takeIf { it.startsWith('!') } ?: throw GatewayFailure(502, "网页签名结果无效。")
                 metadata = readMetadata(result)
@@ -1516,7 +1565,7 @@ class AndroidSignerPool(
         suspend fun bootstrap(reload: Boolean): PageMetadata = onReadyDocument(reload) { initializeDocument(reload) }
 
         private suspend fun initializeDocument(reload: Boolean = false): PageMetadata {
-            val result = call("await window.__ggSignerBridge.bootstrap($reload)")
+            val result = call("await window.__ggSignerBridge.bootstrap($reload)", "网页签名初始化")
             if (!result.optBoolean("ok")) throw GatewayFailure(502, result.optString("error", "页面初始化失败。"))
             metadata = readMetadata(result)
             signerReady.value = true
@@ -1550,7 +1599,25 @@ class AndroidSignerPool(
             }
         }
 
-        private suspend fun call(expression: String): JSONObject {
+        private suspend fun call(expression: String, step: String = "读取网页状态", timeoutMs: Long? = null): JSONObject {
+            val diagnostics = activeDiagnostics ?: UpstreamDiagnostics(logs, account.id)
+            diagnostics.step(step)
+            val started = System.nanoTime()
+            val initial = appState()
+            try {
+                if (timeoutMs == null) return evaluate(expression)
+                return withTimeoutOrNull(timeoutMs) { evaluate(expression) } ?: run {
+                    diagnostics.timeout("$step 等待 WebView 返回超时", elapsed(started), appTransition(initial))
+                    throw GatewayFailure(502, "$step 等待 WebView 返回超时。")
+                }
+            } catch (error: ScriptCallFailure) {
+                val detail = "$step 失败：" + error.message
+                diagnostics.warn(detail + " elapsedMs=" + elapsed(started) + " appState=" + appTransition(initial))
+                throw GatewayFailure(502, detail)
+            }
+        }
+
+        private suspend fun evaluate(expression: String): JSONObject {
             requireOpen()
             val document = navigation.value
             val currentUrl = view.url.orEmpty()
@@ -1566,9 +1633,7 @@ class AndroidSignerPool(
                     const result = await ($expression);
                     window.androidPG.postMessage(JSON.stringify({requestId, result}));
                   } catch (error) {
-                    let message = "页面签名失败。";
-                    try { message = String(error?.message ?? error ?? message); } catch {}
-                    window.androidPG.postMessage(JSON.stringify({requestId, error: message}));
+                    ${ScriptDiagnostics.failureHandler}
                   }
                 })();
             """.trimIndent()
@@ -1712,7 +1777,8 @@ class AndroidSignerPool(
                 }
                 daemonSignal()
                 if (activeWork) {
-                    logs.log("Session", "[${account.label}] ${reason.message}", LogLevel.WARN)
+                    val diagnostics = activeDiagnostics ?: UpstreamDiagnostics(logs, account.id)
+                    diagnostics.warn("网页渲染进程已退出 crashed=" + detail.didCrash() + " appState=" + appState())
                 } else {
                     logs.log("Session", "[${account.label}] 网页渲染进程已空闲回收（下次调用自动唤醒）", LogLevel.INFO)
                 }

@@ -93,6 +93,11 @@ enum class ModelFamily(val label: String) {
 data class Catalog(val entries: List<CatalogEntry>, val usesDefaults: Boolean) {
     val models: List<CatalogModel> get() = entries.filter { it.requiresTier == null }.map { it.model }
 
+    // Only direct requests use this fallback. The public listing stays tied to discovery.
+    internal fun requestEntry(name: String): CatalogEntry? =
+        entries.firstOrNull { it.model.name == name }
+            ?: builtIn.firstOrNull { it.name == name }?.let { CatalogEntry(it, emptySet()) }
+
     fun accepts(account: Account, upstreamModel: String): Boolean {
         val canonical = canonicalUpstreamModel(upstreamModel)
         if (canonical.isEmpty() || resolve(canonical) == null) return false
@@ -112,7 +117,7 @@ data class Catalog(val entries: List<CatalogEntry>, val usesDefaults: Boolean) {
         val thinking = suffix?.removePrefix("-")?.uppercase()
         if (suffix != null) name = name.removeSuffix(suffix)
         if (isExcludedAlias(name)) return null
-        val known = entries.firstOrNull { it.model.name == name }?.model
+        val known = requestEntry(name)?.model
             ?: return null
         if (thinking != null && !known.supportsThinkingVariant(thinking)) return null
         return ModelSpec(requested, known, thinking)
@@ -138,10 +143,11 @@ data class Catalog(val entries: List<CatalogEntry>, val usesDefaults: Boolean) {
     } ?: default
 
     companion object {
-        // Capability codes from MakerSuite ListModels: 1 = text output, 21 = image output, 22 = audio/music output.
+        // Capability codes from MakerSuite ListModels:
+        // 1 = text output, 19 = image generation, 20 = video generation, 21 = image output,
+        // 22 = audio/music output, 26 = live bidi, 37 = speech TTS, 53 = music generation.
         private const val CAPABILITY_TEXT_OUTPUT = 1
-        private const val CAPABILITY_IMAGE_OUTPUT = 21
-        private const val CAPABILITY_AUDIO_OUTPUT = 22
+        private val NON_CHAT_CAPABILITIES = setOf(19, 20, 21, 22, 26, 37, 53)
         private val validId = Regex("[a-z0-9_.-]+")
         val thinkingSuffixes = listOf("-minimal", "-low", "-medium", "-high", "-xhigh")
 
@@ -199,7 +205,7 @@ data class Catalog(val entries: List<CatalogEntry>, val usesDefaults: Boolean) {
         fun builtInTierAllows(upstreamModel: String, tier: AccountTier): Boolean {
             if (tier == AccountTier.UNKNOWN) return true
             return when (canonicalUpstreamModel(upstreamModel)) {
-                "gemini-4-argon", "gemini-4-neon", "gemini-3.1-pro-preview" -> tier == AccountTier.PRO || tier == AccountTier.ULTRA
+                "gemini-4-neon", "gemini-3.1-pro-preview" -> tier == AccountTier.PRO || tier == AccountTier.ULTRA
                 "gemini-4-carbon" -> tier == AccountTier.ULTRA
                 else -> true
             }
@@ -220,12 +226,15 @@ data class Catalog(val entries: List<CatalogEntry>, val usesDefaults: Boolean) {
             return rows.mapNotNull { row ->
                 val name = row[0].text?.takeIf { it.startsWith("models/") }?.removePrefix("models/") ?: return@mapNotNull null
                 val capabilities = row[64].items.mapNotNull { it.integer }
+                // row[78] (proto 79) is Interactions API config: type 1 (row[78][3] == 1) is Interactions/Agent-only,
+                // while type 2 is dual-mode (supports both GenerateContent chat and Interactions).
+                val isInteractionsOnly = row[78][3].integer == 1
                 val hasNonChatPayload = row[66].items.isNotEmpty() || row[68].items.isNotEmpty() ||
-                    row[75].items.isNotEmpty() || row[76].items.isNotEmpty() ||
-                    row[78].present != null || row[89].items.isNotEmpty()
+                    row[70].items.isNotEmpty() || row[75].items.isNotEmpty() ||
+                    row[76].items.isNotEmpty() || isInteractionsOnly || row[89].items.isNotEmpty()
                 if (!name.matches(validId) || isExcludedAlias(name) || row[7].items.none { it.text == "generateContent" } ||
-                    CAPABILITY_TEXT_OUTPUT !in capabilities || CAPABILITY_IMAGE_OUTPUT in capabilities ||
-                    CAPABILITY_AUDIO_OUTPUT in capabilities || hasNonChatPayload) return@mapNotNull null
+                    CAPABILITY_TEXT_OUTPUT !in capabilities || capabilities.any { it in NON_CHAT_CAPABILITIES } ||
+                    hasNonChatPayload) return@mapNotNull null
                 val limit = row[6].long
                 val modes = row[82].items.mapNotNull { it.integer }
                 // Capabilities: 25 = thinking, 52 = thinking_level.
@@ -274,15 +283,15 @@ data class Catalog(val entries: List<CatalogEntry>, val usesDefaults: Boolean) {
         }
 
         private val builtIn = listOf("gemini-3-flash-preview", "gemini-3.1-flash-lite", "gemini-3.1-pro-preview",
-            "gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash", "gemini-4-argon", "gemini-4-carbon",
+            "gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash", "gemini-4-carbon",
             "gemini-4-hydrogen", "gemini-4-neon").map { name ->
             val limit = when (name) {
-                "gemini-4-argon", "gemini-4-carbon" -> 32_768L
+                "gemini-4-carbon" -> 32_768L
                 "gemini-4-hydrogen", "gemini-4-neon" -> 65_536L
                 else -> null
             }
             val tier = when (name) {
-                "gemini-4-argon", "gemini-4-neon", "gemini-3.1-pro-preview" -> AccountTier.PRO
+                "gemini-4-neon", "gemini-3.1-pro-preview" -> AccountTier.PRO
                 "gemini-4-carbon" -> AccountTier.ULTRA
                 else -> null
             }

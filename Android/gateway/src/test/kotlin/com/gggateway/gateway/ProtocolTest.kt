@@ -547,17 +547,28 @@ class ProtocolTest {
     }
 
     @Test fun listModelsParsesThinkingLevelsAndRejectsNoThinkingSuffix() {
-        fun row(id: String, capabilities: List<Int>, thinkingConfig: JsonArray? = null): JsonArray = wire(
+        fun row(id: String, capabilities: List<Int>, thinkingConfig: JsonArray? = null, interactions: JsonArray? = null, videoConfig: JsonArray? = null): JsonArray = wire(
             0 to value("models/$id"),
             3 to value(id),
             7 to wireList(value("generateContent")),
             64 to JsonArray(capabilities.map { requireNotNull(value(it)) }),
+            70 to videoConfig,
             71 to thinkingConfig,
+            78 to interactions,
         )
 
         val rows = listOf(
-            // Level-based model with unordered duplicate codes including XHIGH (5).
-            row("gemini-4-neon", listOf(1, 25, 52), wire(5 to value(3), 6 to wireList(value(5), value(3), value(1), value(4), value(2), value(3)))),
+            // Level-based model with unordered duplicate codes including XHIGH (5) and dual-mode Interactions config (row[78][3] = 2).
+            row(
+                "gemini-4-neon",
+                listOf(1, 25, 52),
+                wire(5 to value(3), 6 to wireList(value(5), value(3), value(1), value(4), value(2), value(3))),
+                interactions = wire(2 to value(1), 3 to value(2)),
+            ),
+            // Interactions/Agent-only model (row[78][3] = 1) must be excluded.
+            row("deep-research-preview", listOf(1, 25), interactions = wire(2 to value(1), 3 to value(1))),
+            // Video model with dual-mode Interactions config (row[78][3] = 2) but non-empty row[70] must be excluded.
+            row("gemini-omni-1.2-flash", listOf(1, 25), interactions = wire(3 to value(2)), videoConfig = wireList(value(1))),
             // Level-based model with subset of levels (even if row[71][3] = 1).
             row("gemini-3-flash-preview", listOf(1, 25, 52), wire(3 to value(1), 5 to value(2), 6 to wireList(value(1), value(2), value(3)))),
             // Model without capability 52 (even with capability 35 and row[71][3] = 1) has no thinking variants.
@@ -571,6 +582,8 @@ class ProtocolTest {
         )
         val parsed = Catalog.parse(")]}'\n" + wireList(JsonArray(rows)).toString()).associateBy { it.name }
         kotlin.test.assertNull(parsed["gemini-flash-latest"])
+        kotlin.test.assertNull(parsed["deep-research-preview"])
+        kotlin.test.assertNull(parsed["gemini-omni-1.2-flash"])
 
         val neon = assertNotNull(parsed["gemini-4-neon"])
         assertEquals(listOf("MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"), neon.thinkingLevels)

@@ -248,8 +248,8 @@ final class ModelQuotaStore: ObservableObject {
         }
 
         switch m {
-        case "gemini-4-argon", "gemini-4-neon":
-            return pick(free: (0, 0), pro: (50, 15_000_000), ultra: (150, 20_000_000))
+        case "gemini-4-neon":
+            return pick(free: (0, 0), pro: (50, 15_000_000), ultra: (100, 15_000_000))
         case "gemini-4-carbon":
             return pick(free: (0, 0), pro: (0, 0), ultra: (150, 20_000_000))
         case "gemini-4-hydrogen":

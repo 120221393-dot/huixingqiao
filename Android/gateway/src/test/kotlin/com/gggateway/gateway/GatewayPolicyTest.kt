@@ -9,6 +9,36 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class GatewayPolicyTest {
+    @Test fun cooldownTextRoundsOnlyTheDisplayedMinutes() {
+        for ((seconds, duration) in listOf(
+            1L to "1 秒", 59L to "59 秒", 60L to "1 分钟", 90L to "1 分钟 30 秒",
+            3_599L to "59 分钟 59 秒", 3_600L to "1 小时", 3_601L to "1 小时 1 分钟",
+            7_199L to "2 小时", 38_880L to "10 小时 48 分钟",
+        )) {
+            val error = accountCooldownFailure(seconds)
+            assertEquals(429, error.status)
+            assertEquals("所有可用账号都在冷却中，请在 ${duration}后重试，或在「账号」页清除冷却。", error.message)
+            assertEquals(seconds, error.retryAfter)
+        }
+    }
+
+    @Test fun partialCatalogFallbackRespectsExplicitTierAndPrefersListedAccounts() {
+        val other = listOf(CatalogModel("gemini-4-argon"))
+        val free = Account(id = "free", signedIn = true, tier = AccountTier.FREE, models = other)
+        val missing = Account(id = "missing", signedIn = true, tier = AccountTier.PRO)
+        val stale = Account(id = "stale", signedIn = true, tier = AccountTier.PRO, models = other)
+        val listed = Account(id = "listed", signedIn = true, tier = AccountTier.ULTRA,
+            models = listOf(CatalogModel("gemini-4-neon", minimumTier = AccountTier.PRO)))
+        val accounts = listOf(free, stale, missing, listed)
+        val state = GatewayState(GatewayPreferences(accounts = accounts)) {}
+        val partial = Catalog.merge(accounts.dropLast(1))
+        assertTrue(partial.resolve("pg-gemini-4-neon-xhigh") != null)
+        assertNull(partial.resolve("pg-gemini-4-carbon-minimal"))
+        assertNull(partial.resolve("pg-gemini-fake"))
+        assertEquals(listOf("listed", "missing", "stale"), state.candidates(Catalog.merge(accounts), "gemini-4-neon").map { it.id })
+        assertEquals(listOf("listed"), state.candidates(Catalog.merge(accounts), "gemini-4-carbon").map { it.id })
+    }
+
     @Test fun importsBrowserExpirationAndSessionVariants() {
         val now = 1_700_000_000L
         val imported = CookieImport.parse("""

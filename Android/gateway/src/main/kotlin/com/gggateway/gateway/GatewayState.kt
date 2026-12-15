@@ -280,14 +280,29 @@ class GatewayState(initial: GatewayPreferences, private val persist: suspend (Ga
 
     fun candidates(catalog: Catalog, model: String, now: Long = System.currentTimeMillis(), excluding: (String) -> Boolean = { false }): List<Account> {
         val current = snapshot
-        val entry = catalog.entries.firstOrNull { it.model.name == model }
+        val entry = catalog.requestEntry(model) ?: return emptyList()
         val allowed = current.accounts.filter {
-            it.available && !excluding(it.id) && it.cooldown(model, now) == null && entry.accepts(it, catalog.usesDefaults)
+            it.available && !excluding(it.id) && it.cooldown(model, now) == null && entry.acceptsRequest(it, catalog.usesDefaults)
         }
-        if (allowed.isEmpty() || current.config.routing == RoutingStrategy.STICKY) return allowed
-        val index = Math.floorMod(cursor.getAndIncrement(), allowed.size)
-        return allowed.drop(index) + allowed.take(index)
+        val (listed, rest) = allowed.partition { it.id in entry.accountIds }
+        val (unknown, unlisted) = rest.partition { it.models.isNullOrEmpty() }
+        val groups = listOf(listed, unknown, unlisted).filter { it.isNotEmpty() }
+        val preferred = groups.firstOrNull() ?: return emptyList()
+        if (preferred.size == 1 || current.config.routing == RoutingStrategy.STICKY) return groups.flatten()
+        val index = Math.floorMod(cursor.getAndIncrement(), preferred.size)
+        return preferred.drop(index) + preferred.take(index) + groups.drop(1).flatten()
     }
+}
+
+// Allow a missing built-in even after a partial refresh, but never override a known tier restriction.
+internal fun CatalogEntry?.acceptsRequest(account: Account, usesDefaults: Boolean): Boolean {
+    this ?: return false
+    val own = account.models?.firstOrNull { it.name == model.name }
+    if (own != null) return own.availableTo(account.tier)
+    if (Catalog.isKnownBuiltInModel(model.name)) {
+        return model.availableTo(account.tier) && Catalog.builtInTierAllows(model.name, account.tier)
+    }
+    return accepts(account, usesDefaults)
 }
 
 internal fun CatalogEntry?.accepts(account: Account, usesDefaults: Boolean): Boolean {

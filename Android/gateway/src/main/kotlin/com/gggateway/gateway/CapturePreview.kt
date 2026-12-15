@@ -11,34 +11,44 @@ import java.io.Reader
 import java.io.SequenceInputStream
 import java.util.Collections
 
-data class CapturePreview(val traffic: CapturedTraffic, val clientRequestTruncated: Boolean)
+data class CapturePreview(
+    val traffic: CapturedTraffic,
+    val clientRequestTruncated: Boolean,
+    val truncatedWireIndices: Set<Int> = emptySet(),
+)
 
 private const val PREVIEW_CHARS = 24_000
 private const val CLIENT_REQUEST_BODY = "clientRequestBody"
 
 internal fun FileInputStream.readPreview(checkActive: () -> Unit): CapturePreview {
     val cursor = CaptureCursor(this, checkActive)
-    val body = cursor.findClientRequestBody()
-    if (body == null) {
-        channel.position(0)
-        return CapturePreview(gatewayJson.decodeFromStream(this), false)
-    }
-
+    val slices = mutableListOf<InputStream>()
     val sample = CharArray(PREVIEW_CHARS + 1)
-    val count = body.decoded.readUpTo(sample)
-    val truncated = count > PREVIEW_CHARS
-    if (truncated) body.bytes.drain()
-    val end = cursor.position
-    var visible = minOf(count, PREVIEW_CHARS)
-    if (visible > 0 && sample[visible - 1].isHighSurrogate()) visible--
-    val replacement = JsonPrimitive(String(sample, 0, visible)).toString().byteInputStream()
-    val slices = listOf(CaptureSlice(this, 0, body.start), replacement, CaptureSlice(this, end, channel.size()))
+    var start = 0L
+    var clientTruncated = false
+    val truncatedWires = mutableSetOf<Int>()
+    cursor.scanRequests { field, index ->
+        val count = field.decoded.readUpTo(sample)
+        if (count > PREVIEW_CHARS) {
+            if (index == null) clientTruncated = true else truncatedWires += index
+            field.bytes.drain()
+            val visible = if (sample[PREVIEW_CHARS - 1].isHighSurrogate()) PREVIEW_CHARS - 1 else PREVIEW_CHARS
+            slices += CaptureSlice(this, start, field.start)
+            slices += JsonPrimitive(String(sample, 0, visible)).toString().byteInputStream()
+            start = cursor.position
+        }
+        false
+    }
+    slices += CaptureSlice(this, start, channel.size())
     val traffic = SequenceInputStream(Collections.enumeration(slices)).use { gatewayJson.decodeFromStream<CapturedTraffic>(it) }
-    return CapturePreview(traffic, truncated)
+    return CapturePreview(traffic, clientTruncated, truncatedWires)
 }
 
 internal fun FileInputStream.openClientRequestBody(checkActive: () -> Unit): Reader? =
-    CaptureCursor(this, checkActive).findClientRequestBody()?.decoded
+    CaptureCursor(this, checkActive).scanRequests { _, index -> index == null }?.decoded
+
+internal fun FileInputStream.openWireBody(roundIndex: Int, checkActive: () -> Unit): Reader? =
+    CaptureCursor(this, checkActive).scanRequests { _, index -> index == roundIndex }?.decoded
 
 private fun Reader.readUpTo(chars: CharArray): Int {
     var count = 0
@@ -100,19 +110,44 @@ private class CaptureCursor(private val input: InputStream, private val checkAct
         return current
     }
 
-    fun findClientRequestBody(): RequestField? {
+    // null identifies the client, -1 a single upstream wire, and 0..n a wire
+    // inside upstreamRounds. Never match an arbitrary nested field by name.
+    fun scanRequests(select: (RequestField, Int?) -> Boolean): RequestField? {
         if (token() != '{'.code) throw IOException("Invalid capture")
+        return scanObject(null, select)
+    }
+
+    private fun scanObject(round: Int?, select: (RequestField, Int?) -> Boolean): RequestField? {
         var next = token()
         while (next == '"'.code) {
             val name = JsonStringContents(QuotedBytes(this).bufferedReader())
-            val key = CharArray(CLIENT_REQUEST_BODY.length + 1)
-            val length = name.readUpTo(key)
-            val request = length == CLIENT_REQUEST_BODY.length && String(key, 0, length) == CLIENT_REQUEST_BODY
+            val key = CharArray(32)
+            val field = String(key, 0, name.readUpTo(key))
             while (name.read() >= 0) { /* Finish consuming the field name. */ }
             if (token() != ':'.code) throw IOException("Invalid capture field")
             val first = token()
-            if (request && first == '"'.code) return RequestField(position - 1, QuotedBytes(this))
-            next = skipValue(first)
+            val client = round == null && field == CLIENT_REQUEST_BODY
+            val wire = if (round == null) field == "upstreamWireBody" else field == "wireBody"
+            next = when {
+                (client || wire) && first == '"'.code -> {
+                    val request = RequestField(position - 1, QuotedBytes(this))
+                    if (select(request, if (client) null else round ?: -1)) return request
+                    request.bytes.drain()
+                    token()
+                }
+                round == null && field == "upstreamRounds" && first == '['.code -> {
+                    var item = token()
+                    var i = 0
+                    while (item != ']'.code) {
+                        if (item != '{'.code) throw IOException("Invalid capture round")
+                        scanObject(i++, select)?.let { return it }
+                        item = token()
+                        if (item == ','.code) item = token() else if (item != ']'.code) throw IOException("Invalid rounds")
+                    }
+                    token()
+                }
+                else -> skipValue(first)
+            }
             if (next == '}'.code) return null
             if (next != ','.code) throw IOException("Invalid capture object")
             next = token()

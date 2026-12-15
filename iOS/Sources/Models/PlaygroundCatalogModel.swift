@@ -74,24 +74,28 @@ struct PlaygroundCatalogModel: Codable, Equatable, Sendable {
             throw CatalogError.invalidResponse
         }
 
-        // Capability codes from MakerSuite ListModels: 1 = text output, 21 = image output, 22 = audio/music output.
+        // Capability codes from MakerSuite ListModels:
+        // 1 = text output, 19 = image generation, 20 = video generation, 21 = image output,
+        // 22 = audio/music output, 26 = live bidi, 37 = speech TTS, 53 = music generation.
         let textOutputCapability = 1
-        let imageOutputCapability = 21
-        let audioOutputCapability = 22
+        let nonChatCapabilities: Set<Int> = [19, 20, 21, 22, 26, 37, 53]
         var seen = Set<String>()
         return rows.compactMap { row in
             guard let name = row[0]?.stringValue, name.hasPrefix("models/"),
                   row[7]?.arrayValue?.contains(.string("generateContent")) == true,
                   let capabilities = row[64]?.arrayValue?.compactMap(\.intValue),
                   capabilities.contains(textOutputCapability),
-                  !capabilities.contains(imageOutputCapability),
-                  !capabilities.contains(audioOutputCapability) else { return nil }
+                  capabilities.allSatisfy({ !nonChatCapabilities.contains($0) }) else { return nil }
 
+            // row[78] (proto 79) is Interactions API config: type 1 (row[78][3] == 1) is Interactions/Agent-only,
+            // while type 2 is dual-mode (supports both GenerateContent chat and Interactions).
+            let isInteractionsOnly = row[78]?[3]?.intValue == 1
             let hasNonChatPayload = (row[66]?.arrayValue?.isEmpty == false)
                 || (row[68]?.arrayValue?.isEmpty == false)
+                || (row[70]?.arrayValue?.isEmpty == false)
                 || (row[75]?.arrayValue?.isEmpty == false)
                 || (row[76]?.arrayValue?.isEmpty == false)
-                || (row[78]?.isNull == false)
+                || isInteractionsOnly
                 || (row[89]?.arrayValue?.isEmpty == false)
             guard !hasNonChatPayload else { return nil }
             let id = String(name.dropFirst("models/".count))

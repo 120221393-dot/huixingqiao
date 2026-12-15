@@ -64,6 +64,8 @@ struct MakerSuiteHTTPError: Sendable {
         } else if statusCode == 403,
                   normalized.hasPrefix("your account must be verified before it can continue using the gemini api") {
             kind = .verificationRequired
+        } else if statusCode == 401 && normalized.contains("unauthorized_client") {
+            kind = .invalidArgument
         } else if statusCode == 401 || (statusCode == 403 && sentence == "the caller does not have permission") {
             kind = .authentication
         } else if (statusCode == 503 && normalized.hasPrefix("this model is currently experiencing high demand"))
@@ -290,11 +292,11 @@ enum MakerSuiteRetryAction: Equatable {
             self = .pauseRegion(failure.message)
         } else if hasOutput {
             self = .stopAfterOutput
-        } else if failure?.statusCode == 400 || (failure?.statusCode == 404 && failure?.kind != .highDemand) {
+        } else if failure?.statusCode == 400 || failure?.kind == .invalidArgument || (failure?.statusCode == 404 && failure?.kind != .highDemand) {
             self = .rejectRequest
         } else if failure?.kind == .authentication, !authRefreshUsed {
             self = .refreshSession
-        } else if failure?.statusCode == 401 {
+        } else if failure?.statusCode == 401 && failure?.kind == .authentication {
             self = .requireLogin
         } else if retriesRemaining > 0, failure?.kind == .highDemand || failure?.kind == .temporaryRateLimit {
             self = .retrySameAccount

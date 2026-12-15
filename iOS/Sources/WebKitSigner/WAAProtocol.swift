@@ -400,7 +400,35 @@ enum WAAShellBridge {
     </html>
     """
 
-    static let initVMScript = #"""
+    // A rejected promise can reach Swift as a generic WKError. Return a fixed
+    // reason instead. Never pass the error message, stack, script or input back.
+    private static func reportingFailures(_ body: String) -> String {
+        #"""
+        const localFailure = {};
+        let failureCode;
+        const failBridge = code => { failureCode = code; return localFailure; };
+        try {
+            \#(body)
+        } catch (error) {
+            if (error === localFailure) return { ggWAAError: failureCode };
+            const info = { ggWAAError: "exception" };
+            try {
+                const name = error && error.name;
+                if (["Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "EvalError",
+                     "URIError", "SecurityError", "InvalidStateError", "NotSupportedError"].includes(name)) {
+                    info.name = name;
+                }
+                for (const key of ["line", "column"]) {
+                    const value = error && error[key];
+                    if (Number.isSafeInteger(value) && value > 0) info[key] = value;
+                }
+            } catch (_) {}
+            return info;
+        }
+        """#
+    }
+
+    static let initVMScript = reportingFailures(#"""
     if (window.__waaVM && typeof window.__waaVM.shutdown === "function") {
         try { window.__waaVM.shutdown(); } catch (_) {}
     }
@@ -408,11 +436,11 @@ enum WAAShellBridge {
 
     const digest = String(scriptDigest || "");
     const entry = String(entryGlobal || "");
-    if (!entry) throw new Error("缺少 WAA 全局入口名");
+    if (!entry) throw failBridge("missingEntry");
 
     if (window.__waaScriptDigest !== digest || !window[entry] || typeof window[entry].a !== "function") {
         const source = String(interpreterSource || "");
-        if (!source) throw new Error("WAA 解释器源码为空");
+        if (!source) throw failBridge("emptySource");
         const script = document.createElement("script");
         script.textContent = source;
         (document.head || document.documentElement).appendChild(script);
@@ -422,7 +450,7 @@ enum WAAShellBridge {
 
     const holder = window[entry];
     if (!holder || typeof holder.a !== "function") {
-        throw new Error("WAA 解释器未暴露初始化函数: " + entry);
+        throw failBridge("missingInitializer");
     }
 
     const bootstrapFlags = [
@@ -438,7 +466,7 @@ enum WAAShellBridge {
         const timer = setTimeout(() => {
             if (!settled) {
                 settled = true;
-                reject(new Error("WAA VM 初始化超时"));
+                reject(failBridge("timeout"));
             }
         }, 15000);
         try {
@@ -449,7 +477,7 @@ enum WAAShellBridge {
                     settled = true;
                     clearTimeout(timer);
                     if (typeof snapshotFn !== "function") {
-                        reject(new Error("WAA 解释器未返回 snapshot 函数"));
+                        reject(failBridge("missingSnapshot"));
                         return;
                     }
                     window.__waaVM = {
@@ -475,12 +503,12 @@ enum WAAShellBridge {
         }
     });
     return { ok: true };
-    """#
+    """#)
 
-    static let snapshotScript = #"""
+    static let snapshotScript = reportingFailures(#"""
     const vm = window.__waaVM;
     if (!vm || typeof vm.snapshot !== "function") {
-        throw new Error("WAA VM 尚未就绪");
+        throw failBridge("notReady");
     }
     const field = document.getElementById("gg-prompt-input") || document.querySelector("ms-prompt-box textarea");
     const digestText = (typeof digest === "string" && digest.length > 0) ? digest : "";
@@ -502,7 +530,7 @@ enum WAAShellBridge {
             const timer = setTimeout(() => {
                 if (!settled) {
                     settled = true;
-                    reject(new Error("WAA snapshot 计算超时"));
+                    reject(failBridge("timeout"));
                 }
             }, 15000);
             try {
@@ -529,7 +557,7 @@ enum WAAShellBridge {
             field.value = "";
         }
     }
-    """#
+    """#)
 
     static let shutdownScript = #"""
     if (window.__waaVM && typeof window.__waaVM.shutdown === "function") {
@@ -586,12 +614,25 @@ final class WAANetworkClient: Sendable {
     static let shared = WAANetworkClient()
 
     private let transport: RequestTransport?
+    private let diagnostics: UpstreamDiagnostics?
 
-    init(transport: RequestTransport? = nil) {
+    init(diagnostics: UpstreamDiagnostics? = nil, transport: RequestTransport? = nil) {
+        self.diagnostics = diagnostics
         self.transport = transport
     }
 
+    // One observer per request (including each manually followed redirect).
+    // No headers or credentials are kept in the timing snapshot.
     private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        private let lock = NSLock()
+        private var captured: UpstreamTimings?
+        var timings: UpstreamTimings? { lock.withLock { captured } }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+            let timings = UpstreamTimings(metrics)
+            lock.withLock { captured = timings }
+        }
+
         func urlSession(
             _ session: URLSession,
             task: URLSessionTask,
@@ -612,18 +653,25 @@ final class WAANetworkClient: Sendable {
         return URLSession(configuration: cfg, delegate: NoRedirectDelegate(), delegateQueue: nil)
     }
 
-    private func send(_ request: URLRequest, timeout: TimeInterval, reusing session: URLSession? = nil) async throws -> (Data, URLResponse) {
+    private func send(
+        _ request: URLRequest, endpoint: UpstreamDiagnostics.Endpoint, timeout: TimeInterval,
+        reusing session: URLSession? = nil
+    ) async throws -> (Data, URLResponse) {
         var timedRequest = request
         timedRequest.timeoutInterval = timeout
         if let transport {
             return try await transport(timedRequest)
         }
-        if let session {
-            return try await session.data(for: timedRequest)
+        let client = session ?? makeSession(timeout: timeout)
+        defer { if session == nil { client.finishTasksAndInvalidate() } }
+        let observer = NoRedirectDelegate()
+        let started = ContinuousClock.now
+        do {
+            return try await client.data(for: timedRequest, delegate: observer)
+        } catch {
+            diagnostics?.logFailure(error, endpoint: endpoint, metrics: observer.timings, started: started)
+            throw error
         }
-        let ephemeral = makeSession(timeout: timeout)
-        defer { ephemeral.finishTasksAndInvalidate() }
-        return try await ephemeral.data(for: timedRequest)
     }
 
     func fetchPageMetadata(
@@ -658,7 +706,7 @@ final class WAANetworkClient: Sendable {
                 req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
             }
 
-            let (data, response) = try await send(req, timeout: 15, reusing: urlSession)
+            let (data, response) = try await send(req, endpoint: .page, timeout: 15, reusing: urlSession)
             guard let http = response as? HTTPURLResponse else {
                 throw URLError(.badServerResponse)
             }
@@ -712,7 +760,7 @@ final class WAANetworkClient: Sendable {
         ) else {
             throw WAAError.notSignedIn
         }
-        let (data, http) = try await postRPC(url: WAAProtocol.loggingContextURL, body: Data("[]".utf8), headers: headers, timeout: 12)
+        let (data, http) = try await postRPC(url: WAAProtocol.loggingContextURL, endpoint: .logging, body: Data("[]".utf8), headers: headers, timeout: 12)
         let respHeaders = MakerSuiteClient.extractStringHeaders(from: http)
         if respHeaders.keys.contains(where: { $0.caseInsensitiveCompare("Set-Cookie") == .orderedSame }) {
             await onResponseCookies?(WAACookieBatch(url: WAAProtocol.loggingContextURL, headers: respHeaders))
@@ -746,7 +794,7 @@ final class WAANetworkClient: Sendable {
         ) else {
             throw WAAError.notSignedIn
         }
-        let (data, http) = try await postRPC(url: WAAProtocol.acceptTermsURL, body: body, headers: headers, timeout: 12)
+        let (data, http) = try await postRPC(url: WAAProtocol.acceptTermsURL, endpoint: .terms, body: body, headers: headers, timeout: 12)
         let respHeaders = MakerSuiteClient.extractStringHeaders(from: http)
         if respHeaders.keys.contains(where: { $0.caseInsensitiveCompare("Set-Cookie") == .orderedSame }) {
             await onResponseCookies?(WAACookieBatch(url: WAAProtocol.acceptTermsURL, headers: respHeaders))
@@ -790,7 +838,7 @@ final class WAANetworkClient: Sendable {
         let body = try JSONValue.array(payload).encodedData()
         let requestBodyText = String(decoding: body, as: UTF8.self)
         let startedAt = ContinuousClock.now
-        let (data, http) = try await postRPC(url: WAAProtocol.createURL, body: body, headers: headers, timeout: 15)
+        let (data, http) = try await postRPC(url: WAAProtocol.createURL, endpoint: .challenge, body: body, headers: headers, timeout: 15)
         let elapsedMs = max(0, startedAt.duration(to: .now).wholeMilliseconds)
         let rawResponseText = String(decoding: data, as: UTF8.self)
         let decodedResponseText = WAAProtocol.decodedChallengeText(data)
@@ -879,7 +927,7 @@ final class WAANetworkClient: Sendable {
             req.setValue(cookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; "), forHTTPHeaderField: "Cookie")
         }
 
-        let (data, response) = try await send(req, timeout: 20)
+        let (data, response) = try await send(req, endpoint: .interpreter, timeout: 20)
         guard let http = response as? HTTPURLResponse else {
             throw URLError(.badServerResponse)
         }
@@ -925,14 +973,16 @@ final class WAANetworkClient: Sendable {
         return headers
     }
 
-    private func postRPC(url: URL, body: Data, headers: [String: String], timeout: TimeInterval) async throws -> (Data, HTTPURLResponse) {
+    private func postRPC(
+        url: URL, endpoint: UpstreamDiagnostics.Endpoint, body: Data, headers: [String: String], timeout: TimeInterval
+    ) async throws -> (Data, HTTPURLResponse) {
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.httpBody = body
         for (k, v) in headers {
             req.setValue(v, forHTTPHeaderField: k)
         }
-        let (data, response) = try await send(req, timeout: timeout)
+        let (data, response) = try await send(req, endpoint: endpoint, timeout: timeout)
         guard let http = response as? HTTPURLResponse else {
             throw URLError(.badServerResponse)
         }

@@ -103,7 +103,7 @@ private data class SettingsSummary(
 private enum class ClearData(val label: String, val detail: String) {
     INVOCATIONS("清空调用记录", "将清空已结束的调用记录。"),
     LOGS("清空运行日志", "将清空本次和历史启动批次的运行日志。"),
-    CAPTURES("清空请求与响应", "将清空已保存的请求与响应。"),
+    CAPTURES("清空请求和响应数据", "将清空已保存的请求与响应。"),
 }
 
 @Composable
@@ -697,10 +697,10 @@ internal fun SettingsLogsScreen(runtime: BridgeRuntime, nav: BridgeNavigation, c
             ToggleSetting("保留运行日志", config.retainLogs) { enabled ->
                 save { it.copy(retainLogs = enabled) }
             }
-            ChoiceSetting("存储上限", config.logLimitMB, listOf(25, 50, 100, 200, 500, 1024), { "$it MB" }) { mb ->
+            ChoiceSetting("存储上限", config.logLimitMB, listOf(20, 50, 100, 200, 500, 1024, config.logLimitMB).distinct().sorted(), { "$it MB" }) { mb ->
                 save { it.copy(logLimitMB = mb) }
             }
-            ChoiceSetting("保留时间", config.logDays, listOf(1, 3, 7, 14, 30, 60, 90), { "$it 天" }) { days ->
+            ChoiceSetting("保留时间", config.logDays, listOf(1, 7, 14, 30, 60, 90, config.logDays).distinct().sorted(), { "$it 天" }) { days ->
                 save { it.copy(logDays = days) }
             }
         }
@@ -759,10 +759,10 @@ internal fun SettingsCapturesScreen(runtime: BridgeRuntime, config: GatewayConfi
             ToggleSetting("保存请求与响应", config.saveCaptures) { enabled ->
                 save { it.copy(saveCaptures = enabled) }
             }
-            ChoiceSetting("存储上限", config.captureLimitMB, listOf(5, 10, 20, 50, 100, 200, 300, 500, 1024), { "$it MB" }) { mb ->
+            ChoiceSetting("存储上限", config.captureLimitMB, listOf(5, 10, 20, 50, 100, 200, 500, 1024, config.captureLimitMB).distinct().sorted(), { "$it MB" }) { mb ->
                 save { it.copy(captureLimitMB = mb) }
             }
-            ChoiceSetting("保留时间", config.captureHours, listOf(1, 6, 12, 24, 72, 168, 336, 720), ::retentionHours) { hours ->
+            ChoiceSetting("保留时间", config.captureHours, listOf(1, 6, 24, 72, 168, 336, 720, config.captureHours).distinct().sorted(), ::retentionHours) { hours ->
                 save { it.copy(captureHours = hours) }
             }
         }
@@ -1550,7 +1550,7 @@ internal fun KeyEditor(nav: BridgeNavigation, config: GatewayConfig) {
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FilledTonalButton(onClick = { nav.keyDraft = LocalApiKey.generate() }, enabled = !nav.pageBusy, modifier = Modifier.weight(1f)) {
-                Text("随机生成")
+                Text("生成随机 Key")
             }
             FilledTonalButton(
                 onClick = { copyText(context, "API Key", normalized, sensitive = true); toast("已复制 API Key") },

@@ -315,7 +315,7 @@ private extension InvocationEvent.Kind {
         case .selected: return "选择账号"
         case .switched: return "切换账号"
         case .skipped: return "跳过账号"
-        case .signed: return "网页签名"
+        case .signed: return "签名完成"
         case .failed: return "上游尝试失败"
         case .retry: return "重试"
         case .cooledDown: return "模型冷却"

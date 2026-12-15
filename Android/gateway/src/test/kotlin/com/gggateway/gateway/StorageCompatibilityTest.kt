@@ -153,6 +153,39 @@ class StorageCompatibilityTest {
         }
     }
 
+    @Test fun largeWireRoundsAreStreamedRedactedAndExportable() = runBlocking {
+        val dir = Files.createTempDirectory("gateway-wire-preview").toFile()
+        try {
+            val store = RawTrafficStore(dir) { GatewayConfig(saveCaptures = true) }
+            val image = "a".repeat(900_000) + "🙂\n\"end"
+            val capture = RequestCapture("")
+            for (number in 1..3) {
+                val data = wire(0 to value(number), 1 to value(image), WireEncoder.PROOF to value("secret-proof"),
+                    WireEncoder.CHECKPOINT to value("secret-checkpoint"))
+                capture.round(number, data, CaptureBuffer().apply { append("round $number") })
+            }
+            val id = UUID.randomUUID().toString()
+            val entry = CapturedTraffic(CaptureSummary(id), upstreamRounds = capture.allRounds)
+            assertEquals(id, store.saveStaged(entry, capture.wireBodies))
+            val preview = assertNotNull(store.preview(id))
+            assertEquals(setOf(0, 1, 2), preview.truncatedWireIndices)
+            assertEquals(3, preview.traffic.upstreamRounds.size)
+            for ((i, round) in preview.traffic.upstreamRounds.withIndex()) {
+                assertTrue(round.wireBody.length <= 24_000)
+                assertEquals("round "+(i+1), round.rawResponse)
+                val output = StringWriter()
+                assertTrue(store.exportWireRequest(id, i) { output })
+                val full = parseJson(output.toString())
+                assertEquals(i+1, full[0].integer)
+                assertEquals(image, full[1].text)
+                assertEquals("<redacted_signature>", full[WireEncoder.PROOF].text)
+                assertEquals("<redacted_continuation_token>", full[WireEncoder.CHECKPOINT].text)
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     @Test fun captureWriteRejectsBodyThatExceedsQuotaAfterJsonEscaping() = runBlocking {
         val dir = Files.createTempDirectory("gateway-capture-write-budget").toFile()
         try {
@@ -214,7 +247,7 @@ class StorageCompatibilityTest {
         assertEquals(CAPTURE_FIELD_LIMIT, capture.clientRaw.size)
         assertEquals(20, capture.lastRound?.number)
         assertEquals("round 20", capture.lastRound?.rawResponse)
-        assertTrue(capture.allRounds.size in 2..16)
+        assertEquals((1..15).toList() + 20, capture.allRounds.map { it.number })
     }
 
     @Test fun expiredAndOversizedLogSegmentsDoNotConsumeRetentionBudget() = runBlocking {

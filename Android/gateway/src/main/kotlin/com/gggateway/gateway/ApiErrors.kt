@@ -14,13 +14,31 @@ import javax.net.ssl.SSLException
 
 open class GatewayFailure(val status: Int, message: String, val rpcStatus: String? = null, val retryAfter: Long? = null) : Exception(message)
 
+internal fun accountCooldownFailure(retryAfterSeconds: Long): GatewayFailure {
+    val seconds = retryAfterSeconds.coerceAtLeast(1)
+    val duration = when {
+        seconds < 60 -> "$seconds 秒"
+        seconds < 3_600 -> {
+            val rest = seconds % 60
+            "${seconds / 60} 分钟" + if (rest == 0L) "" else " $rest 秒"
+        }
+        else -> {
+            // Round up the displayed minutes only. Retry-After stays in seconds.
+            val minutes = (seconds - 1) / 60 + 1
+            val rest = minutes % 60
+            "${minutes / 60} 小时" + if (rest == 0L) "" else " $rest 分钟"
+        }
+    }
+    return GatewayFailure(429, "所有可用账号都在冷却中，请在 ${duration}后重试，或在「账号」页清除冷却。", retryAfter = seconds)
+}
+
 class RegionPaused(message: String) : GatewayFailure(403, message, "PERMISSION_DENIED")
 
 class VerificationRequiredFailure(message: String) : GatewayFailure(403, message, "PERMISSION_DENIED")
 
 class AuthRequiredFailure(message: String) : GatewayFailure(401, message, "UNAUTHENTICATED")
 
-internal enum class UpstreamFailureKind { AUTH, VERIFICATION, REGION, HIGH_DEMAND, TEMPORARY_LIMIT, DAILY_LIMIT, OTHER }
+internal enum class UpstreamFailureKind { AUTH, VERIFICATION, REGION, HIGH_DEMAND, TEMPORARY_LIMIT, DAILY_LIMIT, INVALID_REQUEST, OTHER }
 
 internal class UpstreamFailure(status: Int, body: String) : GatewayFailure(status, message(body, status), rpcName(body)) {
     private val metadata = parse(body)
@@ -32,6 +50,7 @@ internal class UpstreamFailure(status: Int, body: String) : GatewayFailure(statu
     val kind = when {
         status in setOf(400, 403) && sentence in setOf("region not supported", "user location is not supported for the api use") -> UpstreamFailureKind.REGION
         status == 403 && normalized.startsWith("your account must be verified before it can continue using the gemini api") -> UpstreamFailureKind.VERIFICATION
+        status == 401 && "unauthorized_client" in normalized -> UpstreamFailureKind.INVALID_REQUEST
         status == 401 || status == 403 && sentence == "the caller does not have permission" -> UpstreamFailureKind.AUTH
         (status == 503 && normalized.startsWith("this model is currently experiencing high demand")) ||
             (status == 404 && normalized.startsWith("ambiguous request for service")) -> UpstreamFailureKind.HIGH_DEMAND

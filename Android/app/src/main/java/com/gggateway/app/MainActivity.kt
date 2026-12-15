@@ -118,6 +118,16 @@ import java.util.Locale
 import java.util.UUID
 
 class MainActivity : ComponentActivity() {
+    override fun onStart() {
+        super.onStart()
+        (application as BridgeApplication).startedActivities++
+    }
+
+    override fun onStop() {
+        (application as BridgeApplication).startedActivities--
+        super.onStop()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -171,6 +181,7 @@ internal data class CaptureExport(
     val content: String,
     val readClientRequest: Boolean = false,
     val requestLine: String = "",
+    val wireIndex: Int? = null,
 )
 
 internal class BridgeNavigation {
@@ -366,9 +377,26 @@ private fun BridgeApp(runtime: BridgeRuntime, nav: BridgeNavigation) {
             isAppearanceLightNavigationBars = !dark
         }
     }
-    BackHandler(nav.page != null || nav.sorting) {
+    val login = nav.page as? Page.Login
+    var pendingLoginExit by rememberSaveable { mutableStateOf<String?>(null) }
+    val confirmLoginExit = login != null && pendingLoginExit == login.requestId
+    fun requestBack(systemBack: Boolean) {
+        if (nav.pageBusy || confirmLoginExit) return
+        if (login != null && nav.page === login) {
+            val browser = runtime.signers.loginPage(login.requestId)
+            if (browser != null) {
+                // A redirect can set the login cookie before onPageFinished arrives.
+                if (!browser.hasLogin.value) browser.updateLoginStatus()
+                if (browser.hasLogin.value) {
+                    pendingLoginExit = login.requestId
+                    return
+                }
+                if (systemBack && browser.goBack()) return
+            }
+        }
         if (nav.page != null) nav.back() else nav.sorting = false
     }
+    BackHandler(nav.page != null || nav.sorting) { requestBack(systemBack = true) }
     MaterialTheme(colorScheme = colors) {
         CompositionLocalProvider(LocalToast provides toast) {
             Scaffold(
@@ -398,7 +426,7 @@ private fun BridgeApp(runtime: BridgeRuntime, nav: BridgeNavigation) {
                                     Text("取消")
                                 }
                                 null -> Unit
-                                else -> IconButton(onClick = nav::back, enabled = !nav.pageBusy) {
+                                else -> IconButton(onClick = { requestBack(systemBack = false) }, enabled = !nav.pageBusy) {
                                     Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回")
                                 }
                             }
@@ -492,8 +520,23 @@ private fun BridgeApp(runtime: BridgeRuntime, nav: BridgeNavigation) {
                     confirmButton = { TextButton(onClick = { nav.resolveRelogin(confirmed = true) }) { Text("重新登录") } },
                 )
             }
+            if (confirmLoginExit && issue == null) {
+                val newAccount = login.accountId == null
+                AlertDialog(
+                    onDismissRequest = { pendingLoginExit = null },
+                    title = { Text(if (newAccount) "新账号尚未保存" else "登录状态尚未保存") },
+                    text = { Text(if (newAccount) "直接退出将不会添加刚登录的账号。确定退出吗？" else "直接退出将不会保存本次登录。确定退出吗？") },
+                    dismissButton = { TextButton(onClick = { pendingLoginExit = null }) { Text("留在此页") } },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            pendingLoginExit = null
+                            if (nav.page === login) nav.back()
+                        }) { Text("直接退出", color = MaterialTheme.colorScheme.error) }
+                    },
+                )
+            }
             val prompt = updatePrompt
-            if (issue == null && nav.pendingRelogin == null && prompt != null) {
+            if (issue == null && nav.pendingRelogin == null && !confirmLoginExit && prompt != null) {
                 AlertDialog(
                     onDismissRequest = { runtime.updateChecker.ignoreForSession(prompt.version) },
                     title = { Text("发现新版本") },

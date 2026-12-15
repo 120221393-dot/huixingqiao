@@ -38,6 +38,7 @@ final class PlaygroundModelCatalogTests: XCTestCase {
         neon[5] = .int(2_097_152)
         neon[6] = .int(65_536)
         neon[64] = .array([.int(1), .int(91)])
+        neon[78] = .array([.null, .null, .int(1), .int(2)])
         neon[82] = .array([.int(1), .int(3)])
         neon[85] = .int(1_048_576)
 
@@ -55,12 +56,15 @@ final class PlaygroundModelCatalogTests: XCTestCase {
         music[64] = .array([.int(1)])
         music[89] = .array([.string("preset")])
         var interaction = modelRow("new-agent")
-        interaction[78] = .array([.int(1)])
+        interaction[78] = .array([.null, .null, .int(1), .int(1)])
+        var omniVideo = modelRow("gemini-omni-1.2-flash")
+        omniVideo[70] = .array([.int(1)])
+        omniVideo[78] = .array([.null, .null, .null, .int(2)])
         var live = modelRow("new-live-model")
         live[7] = .array([.string("bidiGenerateContent")])
         let latestAlias = modelRow("gemini-flash-latest")
 
-        let wire = JSONValue.array([.array([neon, image, mixedOutput, transcription, tts, music, interaction, live, latestAlias].map(JSONValue.array))])
+        let wire = JSONValue.array([.array([neon, image, mixedOutput, transcription, tts, music, interaction, omniVideo, live, latestAlias].map(JSONValue.array))])
         let models = try PlaygroundCatalogModel.parseListModels(Data((")]}'\n" + wire.encodedString()).utf8))
         let model = try XCTUnwrap(models.first)
         XCTAssertEqual(models.map(\.id), ["pg-gemini-4-neon"])
@@ -282,22 +286,23 @@ final class PlaygroundModelCatalogTests: XCTestCase {
 
     func testThinkingLevelsClampToModelMinAndMaxAcrossOpenAIAndGemini() throws {
         let messages: JSONValue = .array([.object(["role": .string("user"), "content": .string("Think")])])
-        let argon = try XCTUnwrap(PlaygroundModelCatalog.resolve("pg-gemini-4-argon"))
+        XCTAssertNil(PlaygroundModelCatalog.resolve("pg-gemini-4-argon"))
+        let carbon = try XCTUnwrap(PlaygroundModelCatalog.resolve("pg-gemini-4-carbon"))
         let hydrogen = try XCTUnwrap(PlaygroundModelCatalog.resolve("pg-gemini-4-hydrogen"))
         let flash3 = try XCTUnwrap(PlaygroundModelCatalog.resolve("pg-gemini-3-flash-preview"))
 
-        XCTAssertNil(PlaygroundModelCatalog.resolve("pg-gemini-4-argon-minimal"))
+        XCTAssertNil(PlaygroundModelCatalog.resolve("pg-gemini-4-carbon-minimal"))
         XCTAssertNil(PlaygroundModelCatalog.resolve("pg-gemini-4-hydrogen-minimal"))
         XCTAssertNil(PlaygroundModelCatalog.resolve("pg-gemini-3.8-flash-minimal"))
         XCTAssertNil(PlaygroundModelCatalog.resolve("pg-gemini-3.1-pro-preview-minimal"))
 
         let argonMinimal = try APIConverters.openAIToGeminiRequest(
-            .object(["messages": messages, "reasoning_effort": .string("minimal")]), spec: argon
+            .object(["messages": messages, "reasoning_effort": .string("minimal")]), spec: carbon
         )
         XCTAssertEqual(argonMinimal["generationConfig"]?["thinkingConfig"]?["thinkingLevel"], .string("LOW"))
 
         let argonMax = try APIConverters.openAIToGeminiRequest(
-            .object(["messages": messages, "reasoning_effort": .string("max")]), spec: argon
+            .object(["messages": messages, "reasoning_effort": .string("max")]), spec: carbon
         )
         XCTAssertEqual(argonMax["generationConfig"]?["thinkingConfig"]?["thinkingLevel"], .string("HIGH"))
 
@@ -321,7 +326,7 @@ final class PlaygroundModelCatalogTests: XCTestCase {
                 "contents": .array([.object(["parts": .array([.object(["text": .string("hi")])])])]),
                 "generationConfig": .object(["thinkingConfig": .object(["thinkingLevel": .string("MINIMAL")])])
             ]),
-            spec: argon
+            spec: carbon
         )
         XCTAssertEqual(nativeMinimal["generationConfig"]?["thinkingConfig"]?["thinkingLevel"], .string("LOW"))
 
@@ -335,19 +340,19 @@ final class PlaygroundModelCatalogTests: XCTestCase {
         XCTAssertEqual(nativeMax["generationConfig"]?["thinkingConfig"]?["thinkingLevel"], .string("XHIGH"))
 
         let disabledArgon = try APIConverters.openAIToGeminiRequest(
-            .object(["messages": messages, "reasoning_effort": .string("none")]), spec: argon
+            .object(["messages": messages, "reasoning_effort": .string("none")]), spec: carbon
         )
         XCTAssertEqual(disabledArgon["generationConfig"]?["thinkingConfig"]?["includeThoughts"], .bool(true))
         XCTAssertEqual(disabledArgon["generationConfig"]?["thinkingConfig"]?["thinkingLevel"], .string("LOW"))
         XCTAssertNil(disabledArgon["generationConfig"]?["thinkingConfig"]?["thinkingBudget"])
-        let disabledArgonWire = try MakerSuiteWireEncoder.encodeRequest(disabledArgon, upstreamModel: argon.upstreamModel)
+        let disabledArgonWire = try MakerSuiteWireEncoder.encodeRequest(disabledArgon, upstreamModel: carbon.upstreamModel)
         let disabledArgonWireThinking = disabledArgonWire[MakerSuiteWireEncoder.RequestSlot.config][MakerSuiteWireEncoder.ConfigSlot.thinking]
         XCTAssertEqual(disabledArgonWireThinking?[0], .int(1))
         XCTAssertEqual(disabledArgonWireThinking?[1], .null)
         XCTAssertEqual(disabledArgonWireThinking?[3], .int(1))
 
         let disabledArgonExplicitHide = try APIConverters.openAIToGeminiRequest(
-            .object(["messages": messages, "reasoning_effort": .string("none"), "include_thoughts": .bool(false)]), spec: argon
+            .object(["messages": messages, "reasoning_effort": .string("none"), "include_thoughts": .bool(false)]), spec: carbon
         )
         XCTAssertEqual(disabledArgonExplicitHide["generationConfig"]?["thinkingConfig"]?["includeThoughts"], .bool(false))
         XCTAssertEqual(disabledArgonExplicitHide["generationConfig"]?["thinkingConfig"]?["thinkingLevel"], .string("LOW"))
@@ -371,7 +376,7 @@ final class PlaygroundModelCatalogTests: XCTestCase {
                     "contents": .array([.object(["parts": .array([.object(["text": .string("hi")])])])]),
                     "generationConfig": .object(["thinkingConfig": .object(["thinkingBudget": zeroBudget])])
                 ]),
-                spec: argon
+                spec: carbon
             )
             XCTAssertEqual(nativeDisabledArgon["generationConfig"]?["thinkingConfig"]?["includeThoughts"], .bool(true))
             XCTAssertEqual(nativeDisabledArgon["generationConfig"]?["thinkingConfig"]?["thinkingLevel"], .string("LOW"))
@@ -402,27 +407,27 @@ final class PlaygroundModelCatalogTests: XCTestCase {
         XCTAssertEqual(disabledLegacyString["generationConfig"]?["thinkingConfig"]?["includeThoughts"], .bool(false))
         XCTAssertEqual(disabledLegacyString["generationConfig"]?["thinkingConfig"]?["thinkingBudget"], .int(0))
 
-        let argonHigh = try XCTUnwrap(PlaygroundModelCatalog.resolve("pg-gemini-4-argon-high"))
+        let carbonHigh = try XCTUnwrap(PlaygroundModelCatalog.resolve("pg-gemini-4-carbon-high"))
         let nativeDisabledWithSuffix = try APIConverters.prepareNativeGeminiRequest(
             .object([
                 "contents": .array([.object(["parts": .array([.object(["text": .string("hi")])])])]),
                 "generationConfig": .object(["thinkingConfig": .object(["thinkingLevel": .string("NONE")])])
             ]),
-            spec: argonHigh
+            spec: carbonHigh
         )
         XCTAssertEqual(nativeDisabledWithSuffix["generationConfig"]?["thinkingConfig"]?["includeThoughts"], .bool(true))
         XCTAssertEqual(nativeDisabledWithSuffix["generationConfig"]?["thinkingConfig"]?["thinkingLevel"], .string("HIGH"))
         XCTAssertNil(nativeDisabledWithSuffix["generationConfig"]?["thinkingConfig"]?["thinkingBudget"])
 
         let openAIDisabledWithSuffix = try APIConverters.openAIToGeminiRequest(
-            .object(["messages": messages, "reasoning_effort": .string("none")]), spec: argonHigh
+            .object(["messages": messages, "reasoning_effort": .string("none")]), spec: carbonHigh
         )
         XCTAssertEqual(openAIDisabledWithSuffix["generationConfig"]?["thinkingConfig"]?["includeThoughts"], .bool(true))
         XCTAssertEqual(openAIDisabledWithSuffix["generationConfig"]?["thinkingConfig"]?["thinkingLevel"], .string("HIGH"))
         XCTAssertNil(openAIDisabledWithSuffix["generationConfig"]?["thinkingConfig"]?["thinkingBudget"])
 
         let openAIExplicitHideWithSuffix = try APIConverters.openAIToGeminiRequest(
-            .object(["messages": messages, "reasoning_effort": .string("none"), "include_thoughts": .bool(false)]), spec: argonHigh
+            .object(["messages": messages, "reasoning_effort": .string("none"), "include_thoughts": .bool(false)]), spec: carbonHigh
         )
         XCTAssertEqual(openAIExplicitHideWithSuffix["generationConfig"]?["thinkingConfig"]?["includeThoughts"], .bool(false))
         XCTAssertEqual(openAIExplicitHideWithSuffix["generationConfig"]?["thinkingConfig"]?["thinkingLevel"], .string("HIGH"))
@@ -433,7 +438,7 @@ final class PlaygroundModelCatalogTests: XCTestCase {
                 "contents": .array([.object(["parts": .array([.object(["text": .string("hi")])])])]),
                 "generationConfig": .object(["thinkingConfig": .object(["thinkingBudget": .int(0), "includeThoughts": .bool(false)])])
             ]),
-            spec: argonHigh
+            spec: carbonHigh
         )
         XCTAssertEqual(nativeExplicitHideWithSuffix["generationConfig"]?["thinkingConfig"]?["includeThoughts"], .bool(false))
         XCTAssertEqual(nativeExplicitHideWithSuffix["generationConfig"]?["thinkingConfig"]?["thinkingLevel"], .string("HIGH"))

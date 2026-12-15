@@ -7,7 +7,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -188,7 +187,7 @@ internal fun RecordsToolbar(runtime: BridgeRuntime, nav: BridgeNavigation) {
         val captures by runtime.captures.summaries.collectAsStateWithLifecycle()
         captures.isNotEmpty()
     }
-    val action = if (calls) "清空调用记录" else "清空请求与响应"
+    val action = if (calls) "清空调用记录" else "清空请求和响应数据"
     IconButton(onClick = { confirm = true }, enabled = canClear) {
         Icon(Icons.Outlined.Delete, action)
     }
@@ -229,7 +228,7 @@ internal fun RecordsScreen(runtime: BridgeRuntime, nav: BridgeNavigation) {
                 InvocationList(runtime, nav, callsQuery)
             }
             RecordSection.CAPTURES -> diagnosticsState.SaveableStateProvider(RecordSection.CAPTURES.name) {
-                SearchBox(captureQuery, { captureQuery = it }, "搜索模型、路径或账号")
+                SearchBox(captureQuery, { captureQuery = it }, "搜索模型、路径、协议或账号")
                 CaptureList(runtime, nav, captureQuery)
             }
             RecordSection.LOGS -> diagnosticsState.SaveableStateProvider(RecordSection.LOGS.name) {
@@ -1036,7 +1035,7 @@ private fun InvocationFilterSheet(
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                SectionTitle("接入协议")
+                SectionTitle("协议")
                 val protocols: List<ApiProtocol?> = listOf(null, ApiProtocol.OPENAI, ApiProtocol.GEMINI)
                 SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
                     protocols.forEachIndexed { idx, proto ->
@@ -1571,8 +1570,9 @@ private fun InvocationTimeline(events: List<InvocationEvent>) {
                     }
                     Column(Modifier.weight(1f).padding(top = 3.dp, bottom = if (index < events.lastIndex) 12.dp else 2.dp),
                         verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Text(event.title, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
-                        if (event.detail.isNotBlank()) Text(event.detail, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                        Text(event.timelineTitle, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                        val detail = event.timelineDetail
+                        if (detail.isNotBlank()) Text(detail, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                     }
                     Text("+${duration(event.offsetMs)}", Modifier.padding(top = 4.dp),
                         style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"), color = colors.onSurfaceVariant)
@@ -1581,6 +1581,26 @@ private fun InvocationTimeline(events: List<InvocationEvent>) {
         }
     }
 }
+
+// 事件原名还用于区分成功、取消和失败。只统一展示文案，已有记录同样适用。
+private val InvocationEvent.timelineTitle: String
+    get() = when (title) {
+        "选中账号" -> "选择账号"
+        "网页签名" -> "签名完成"
+        "收到首包", "收到上游首段响应" -> "首段响应"
+        "长输出续写" -> "自动续写"
+        "请求完成", "请求取消", "请求失败" -> "请求结束"
+        else -> title
+    }
+
+private val InvocationEvent.timelineDetail: String
+    get() = detail.ifBlank {
+        when (title) {
+            "收到首包" -> "收到上游首段内容"
+            "收到上游首段响应" -> title
+            else -> ""
+        }
+    }
 
 @Composable
 private fun timelineStyle(title: String): Pair<ImageVector, Color> {
@@ -1677,7 +1697,7 @@ private fun CaptureList(runtime: BridgeRuntime, nav: BridgeNavigation, search: S
     LazyColumn(contentPadding = PaddingValues(bottom = 16.dp)) {
         item {
             Column(Modifier.padding(bottom = 4.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).selectableGroup(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FlowRow(Modifier.fillMaxWidth().selectableGroup(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     CaptureCategory.entries.forEach { key -> RecordFilterPill(key.label, category == key) { category = key } }
                     RecordFilterPill("全部", category == null) { category = null }
                 }
@@ -1949,7 +1969,7 @@ private fun RuntimeLogs(runtime: BridgeRuntime, nav: BridgeNavigation, search: S
                         else localTime(history.firstOrNull { it.id == id }?.started?.toEpochMilli() ?: id, true)
                     }) { nav.selectedLogLaunchId = it }
                 }
-                Row(Modifier.horizontalScroll(rememberScrollState()).selectableGroup(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FlowRow(Modifier.fillMaxWidth().selectableGroup(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     listOf(null, LogLevel.INFO, LogLevel.WARN, LogLevel.ERROR).forEach { filter ->
                         val label = when (filter) {
                             null -> "全部"
@@ -2010,7 +2030,9 @@ internal fun CaptureScreen(runtime: BridgeRuntime, nav: BridgeNavigation, id: St
         if (pending != null) nav.captureExport = null
         if (uri != null && pending != null) runtime.scope.perform(runtime) {
             fun destination() = resolver.openOutputStream(uri)?.bufferedWriter() ?: error("无法保存文件。")
-            if (pending.readClientRequest) {
+            if (pending.wireIndex != null) {
+                check(runtime.captures.exportWireRequest(id, pending.wireIndex, ::destination)) { "找不到已保存的上游请求。" }
+            } else if (pending.readClientRequest) {
                 check(runtime.captures.exportClientRequest(id, pending.content, pending.requestLine, ::destination)) { "找不到已保存的请求。" }
             } else {
                 withContext(Dispatchers.IO) { destination().use { it.write(pending.content) } }
@@ -2038,13 +2060,17 @@ internal fun CaptureScreen(runtime: BridgeRuntime, nav: BridgeNavigation, id: St
     val hasWire = entry.upstreamWireBody.isNotBlank() || wireRounds.isNotEmpty()
     val showWire = prefersWire && hasWire
     val clientRequest = side == CaptureSide.REQUEST && !showWire
-    val requestTruncated = clientRequest && capture?.clientRequestTruncated == true
     val rounds = when (side) {
         CaptureSide.REQUEST -> if (showWire) wireRounds else emptyList()
         CaptureSide.UPSTREAM -> responseRounds
         CaptureSide.CLIENT -> emptyList()
     }
     val round = rounds.firstOrNull { it.number == preferredRound } ?: rounds.firstOrNull()
+    val wireIndex = if (side == CaptureSide.REQUEST && showWire) {
+        round?.let { entry.upstreamRounds.indexOf(it) } ?: -1
+    } else null
+    val requestTruncated = (clientRequest && capture?.clientRequestTruncated == true) ||
+        (wireIndex != null && capture?.truncatedWireIndices?.contains(wireIndex) == true)
     val requestLine = remember(entry.summary.method, entry.summary.clientPath) {
         listOf(entry.summary.method, entry.summary.clientPath).filter(String::isNotBlank).joinToString(" ")
     }
@@ -2114,9 +2140,9 @@ internal fun CaptureScreen(runtime: BridgeRuntime, nav: BridgeNavigation, id: St
                     ChoiceSetting("请求来源", showWire, listOf(false, true), { if (it) "发往上游" else "客户端请求" }) { prefersWire = it }
                 }
                 if (round != null && format == CaptureFormat.RAW && rounds.size > 1) {
-                    ChoiceSetting("生成轮次", round.number, rounds.map { it.number }, { "第 $it 轮" }) { preferredRound = it }
+                    ChoiceSetting("上游轮次", round.number, rounds.map { it.number }, { "第 $it 轮" }) { preferredRound = it }
                 }
-                if (modes.size > 1) Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (modes.size > 1) FlowRow(Modifier.fillMaxWidth().selectableGroup(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     modes.forEach { mode -> FilterChip(format == mode, { preferred = mode }, {
                         Text(if (mode == CaptureFormat.FRAGMENTS && fragments.isNotEmpty()) "${mode.label} (${fragments.size})" else mode.label)
                     }) }
@@ -2135,7 +2161,9 @@ internal fun CaptureScreen(runtime: BridgeRuntime, nav: BridgeNavigation, id: St
                                 entry.clientRequestHeaders,
                                 readClientRequest = true,
                                 requestLine = requestLine,
-                            ) else CaptureExport(id, exportText())
+                            ) else if (wireIndex != null) {
+                                CaptureExport(id, "", wireIndex = wireIndex)
+                            } else CaptureExport(id, exportText())
                             runCatching { export.launch("gggateway-capture-${entry.summary.id.take(8)}.txt") }.onFailure {
                                 nav.captureExport = null
                                 runtime.report(it)

@@ -121,6 +121,27 @@ enum AccountSetupTarget {
     }
 }
 
+enum WebLoginSaveState {
+    case signedOut, saved, unsaved
+
+    init(session: StoredSession, existing: AccountProfile?) {
+        guard let current = session.sapisidValues else {
+            self = .signedOut
+            return
+        }
+        // An existing account opens its own WebKit store. Simply opening it
+        // does not constitute a new login, nor does a routine cookie rotation.
+        guard let existing, existing.loginRequired != true,
+              let previous = existing.session.sapisidValues, previous == current,
+              existing.session.authUserIndex == session.authUserIndex,
+              !session.invalidatesCredentialRevision(comparedTo: existing.session) else {
+            self = .unsaved
+            return
+        }
+        self = .saved
+    }
+}
+
 struct LoginWebViewSheet: View {
     let target: AccountSetupTarget
     var onAccountAdded: (() -> Void)? = nil
@@ -129,7 +150,9 @@ struct LoginWebViewSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var currentURL = ""
-    @State private var hasSAPISID = false
+    @State private var loginState = WebLoginSaveState.signedOut
+    @State private var loginCheckID = UUID()
+    @State private var showExitConfirmation = false
     @State private var isLoading = true
     @State private var isFinishing = false
     @State private var credentialEdit: UUID?
@@ -139,6 +162,8 @@ struct LoginWebViewSheet: View {
     @State private var pageZoom: CGFloat = 1.0
     @State private var draftDataStore = WKWebsiteDataStore.nonPersistent()
     @State private var detectedEmail = ""
+
+    private var hasSAPISID: Bool { loginState != .signedOut }
 
     private var loginDataStore: WKWebsiteDataStore {
         if let id = target.accountID { return container.pool.dataStore(for: id) }
@@ -190,10 +215,11 @@ struct LoginWebViewSheet: View {
                         pageZoom: pageZoom,
                         currentURL: $currentURL,
                         isLoading: $isLoading,
-                        onNavigationFinished: {
-                            Task { await updateLoginStatus() }
-                        },
-                        onEmailDetected: { detectedEmail = $0 }
+                        onSessionChanged: { loginCheckID = UUID() },
+                        onEmailDetected: { email in
+                            detectedEmail = email
+                            if !email.isEmpty { loginCheckID = UUID() }
+                        }
                     )
                 } else if let loginPreparationError {
                     ContentUnavailableView("暂时无法登录", systemImage: "person.crop.circle.badge.exclamationmark",
@@ -208,7 +234,7 @@ struct LoginWebViewSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
+                    Button("取消") { requestExit() }
                         .disabled(isFinishing)
                 }
                 ToolbarItem(placement: .confirmationAction) {
@@ -235,13 +261,14 @@ struct LoginWebViewSheet: View {
                             return
                         }
                         credentialEdit = edit
+                        loginCheckID = UUID()
                         loginPreparationError = nil
                     } catch {
                         if !Task.isCancelled { loginPreparationError = error.localizedDescription }
                     }
                 }
-                await updateLoginStatus()
             }
+            .task(id: loginCheckID) { await updateLoginStatus() }
             .onDisappear {
                 if let id = target.accountID, let credentialEdit {
                     container.pool.endCredentialEdit(for: id, edit: credentialEdit)
@@ -251,18 +278,42 @@ struct LoginWebViewSheet: View {
                 Button("好", role: .cancel) {}
             }
         }
-        .interactiveDismissDisabled(isFinishing)
+        .interactiveDismissDisabled(isFinishing || loginState == .unsaved)
+        .background {
+            if loginState == .unsaved {
+                LoginDismissAttempt(onAttempt: requestExit)
+                    .frame(width: 0, height: 0)
+            }
+        }
+        .alert(target.accountID == nil ? "新账号尚未保存" : "登录状态尚未保存",
+               isPresented: $showExitConfirmation) {
+            Button("留在此页", role: .cancel) {}
+            Button("直接退出", role: .destructive) { dismiss() }
+        } message: {
+            Text(target.accountID == nil
+                 ? "直接退出将不会添加刚登录的账号。确定退出吗？"
+                 : "直接退出将不会保存本次登录。确定退出吗？")
+        }
+    }
+
+    private func requestExit() {
+        guard !isFinishing, !showLoginError else { return }
+        if loginState == .unsaved {
+            showExitConfirmation = true
+        } else {
+            dismiss()
+        }
     }
 
     private func updateLoginStatus() async {
-        if target.accountID != nil {
-            guard credentialEdit != nil else { return }
-            var browserSession = StoredSession()
-            browserSession.cookies = await AccountSignerInstance.googleCookies(from: loginDataStore)
-            hasSAPISID = browserSession.hasSAPISID
-        } else {
-            hasSAPISID = await draftSession().hasSAPISID
-        }
+        guard target.accountID == nil || credentialEdit != nil else { return }
+        var session = StoredSession()
+        session.cookies = await AccountSignerInstance.googleCookies(from: loginDataStore)
+        guard !Task.isCancelled, !isFinishing else { return }
+        let existing = target.accountID.flatMap { container.pool.profile(for: $0) }
+        session.authUserIndex = browserAuthUserIndex.map(String.init) ?? existing?.session.authUserIndex ?? "0"
+        session.email = detectedEmail
+        loginState = WebLoginSaveState(session: session, existing: existing)
     }
 
     private func draftSession() async -> StoredSession {
@@ -289,8 +340,8 @@ struct LoginWebViewSheet: View {
             container.refreshAfterCredentialUpdate(id: id)
         case .new(let label):
             let session = await draftSession()
-            hasSAPISID = session.hasSAPISID
-            guard hasSAPISID else {
+            loginState = WebLoginSaveState(session: session, existing: nil)
+            guard session.hasSAPISID else {
                 loginErrorMessage = "请先完成 Google 登录"
                 showLoginError = true
                 return
@@ -306,7 +357,66 @@ struct LoginWebViewSheet: View {
             }
         }
 
+        loginState = .saved
         dismiss()
+    }
+}
+
+// SwiftUI can block a sheet swipe on iOS 17, but does not notify the view
+// about the attempt. Only observe the presented sheet while a login is pending.
+private struct LoginDismissAttempt: UIViewControllerRepresentable {
+    let onAttempt: () -> Void
+
+    func makeUIViewController(context: Context) -> Observer { Observer() }
+
+    func updateUIViewController(_ observer: Observer, context: Context) {
+        observer.onAttempt = onAttempt
+        observer.attach()
+    }
+
+    static func dismantleUIViewController(_ observer: Observer, coordinator: ()) {
+        observer.detach()
+    }
+
+    final class Observer: UIViewController, UIAdaptivePresentationControllerDelegate {
+        var onAttempt: (() -> Void)?
+        private weak var sheet: UIPresentationController?
+        private weak var original: UIAdaptivePresentationControllerDelegate?
+
+        override func didMove(toParent parent: UIViewController?) {
+            super.didMove(toParent: parent)
+            if parent == nil { detach() } else { attach() }
+        }
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            attach()
+        }
+
+        func attach() {
+            guard var host = parent else { return }
+            while let next = host.parent { host = next }
+            guard host.presentingViewController != nil, let presentation = host.presentationController,
+                  presentation.delegate !== self else { return }
+            detach()
+            sheet = presentation
+            original = presentation.delegate
+            presentation.delegate = self
+        }
+
+        func detach() {
+            if let sheet, sheet.delegate === self { sheet.delegate = original }
+            sheet = nil
+            original = nil
+        }
+
+        func presentationControllerShouldDismiss(_ presentationController: UIPresentationController) -> Bool {
+            false
+        }
+
+        func presentationControllerDidAttemptToDismiss(_ presentationController: UIPresentationController) {
+            onAttempt?()
+        }
     }
 }
 
@@ -316,7 +426,7 @@ private struct InteractiveLoginWebView: UIViewRepresentable {
     let pageZoom: CGFloat
     @Binding var currentURL: String
     @Binding var isLoading: Bool
-    let onNavigationFinished: () -> Void
+    let onSessionChanged: () -> Void
     let onEmailDetected: (String) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -331,6 +441,7 @@ private struct InteractiveLoginWebView: UIViewRepresentable {
         wv.customUserAgent = AccountSignerInstance.safariUserAgent
         wv.pageZoom = pageZoom
         wv.navigationDelegate = context.coordinator
+        dataStore.httpCookieStore.add(context.coordinator)
         wv.load(URLRequest(url: initialURL))
         return wv
     }
@@ -344,18 +455,24 @@ private struct InteractiveLoginWebView: UIViewRepresentable {
 
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
         coordinator.invalidateEmailProbe()
+        uiView.configuration.websiteDataStore.httpCookieStore.remove(coordinator)
         uiView.navigationDelegate = nil
         uiView.stopLoading()
         uiView.loadHTMLString("", baseURL: nil)
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate {
+    @MainActor
+    final class Coordinator: NSObject, WKNavigationDelegate, WKHTTPCookieStoreObserver {
         var parent: InteractiveLoginWebView
         private var currentNavigation: WKNavigation?
         private var emailProbeRevision = UUID()
         init(parent: InteractiveLoginWebView) { self.parent = parent }
 
         func invalidateEmailProbe() { emailProbeRevision = UUID() }
+
+        func cookiesDidChange(in cookieStore: WKHTTPCookieStore) {
+            parent.onSessionChanged()
+        }
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
             currentNavigation = navigation
@@ -367,7 +484,7 @@ private struct InteractiveLoginWebView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             guard stopLoading(for: navigation, on: webView) else { return }
-            parent.onNavigationFinished()
+            parent.onSessionChanged()
             let revision = emailProbeRevision
             probeAccountEmail(on: webView, revision: revision)
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self, weak webView] in

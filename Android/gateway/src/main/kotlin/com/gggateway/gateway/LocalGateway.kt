@@ -327,7 +327,7 @@ class LocalGateway(
                 val delivery = requestedDelivery ?: if (request["stream"].boolean == true) Delivery.SSE else Delivery.ONE
                 val safeName = diagnosticField(name, 256)
                 trace.update { it.copy(model = safeName, delivery = delivery.label) }
-                val spec = catalog.resolve(name) ?: throw GatewayFailure(404, "Model not found: $safeName")
+                val spec = catalog.resolve(name) ?: throw GatewayFailure(404, "Unknown model: $safeName")
                 val body = RequestConversion.gemini(protocol, request, spec, signatures)
                 val search = body["tools"].items.any { it["googleSearch"].present != null }
                 val wire = WireEncoder.encode(body, spec.model.name)
@@ -413,7 +413,7 @@ class LocalGateway(
                         upstreamRounds = captured.allRounds, upstreamChunks = captured.upstreamChunks,
                         upstreamMergedResponse = capturedJson(response?.mergedGemini()),
                         clientRawResponse = clientResponse ?: captured.clientRaw.text(), clientChunks = captured.clientChunks,
-                        clientMergedResponse = clientResponse ?: capturedJson(response?.clientResponse())))
+                        clientMergedResponse = clientResponse ?: capturedJson(response?.clientResponse())), captured.wireBodies)
                 }.onFailure { logs.log("Capture", "请求与响应数据保存失败（${it.javaClass.simpleName}）", LogLevel.WARN) }.getOrNull() else null
                 trace.finish(end, code, errorMessage, captureId, response?.groundingSources ?: 0)
                 if (end != InvocationStatus.SUCCESS) logs.log("Request", "[${trace.record.id.take(6)}] HTTP $code $errorMessage", LogLevel.WARN)

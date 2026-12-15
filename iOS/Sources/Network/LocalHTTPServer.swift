@@ -423,7 +423,7 @@ final class LocalHTTPServer: ObservableObject {
                     modes = []
                 } else {
                     switch spec.upstreamModel {
-                    case "gemini-4-argon", "gemini-4-neon", "gemini-3.1-pro-preview": modes = [3]
+                    case "gemini-4-neon", "gemini-3.1-pro-preview": modes = [3]
                     case "gemini-4-carbon": modes = [4]
                     default: modes = []
                     }
@@ -530,6 +530,8 @@ final class LocalHTTPServer: ObservableObject {
                   CatalogAccount(current) == target else { return }
             if models.isEmpty {
                 logger.warn("Models", "[\(account.label)] ListModels 没有可接入的模型")
+            } else {
+                logger.info("Upstream", "[\(current.label)] 已载入 \(models.count) 个文本模型")
             }
             cachedCatalogs[account.id] = CachedCatalog(revision: target.revision, authUserIndex: target.authUserIndex, models: models)
             saveModelCatalogCache()
@@ -1338,7 +1340,7 @@ final class LocalHTTPServer: ObservableObject {
                 logger.error(kind.rawValue, "[\(id)] 请求失败 (\(model)): \(message)")
                 var errorStatus: String?
                 if case .httpError(let upstream)? = error as? MakerSuiteClient.UpstreamError {
-                    errorStatus = upstream.rpcStatus
+                    errorStatus = upstream.kind == .invalidArgument ? "INVALID_ARGUMENT" : upstream.rpcStatus
                 }
                 await recordFinish(id: id, status: .error, httpStatus: status, errorStatus: errorStatus, error: message)
                 return (status, message)
@@ -1370,7 +1372,7 @@ final class LocalHTTPServer: ObservableObject {
         var message = error.localizedDescription
         var upstreamStatus: String?
         if case .httpError(let failure)? = upstreamError {
-            upstreamStatus = failure.rpcStatus
+            upstreamStatus = failure.kind == .invalidArgument ? "INVALID_ARGUMENT" : failure.rpcStatus
             if (status == 400 || status == 404) && failure.kind != .unsupportedRegion {
                 message = failure.message
             }

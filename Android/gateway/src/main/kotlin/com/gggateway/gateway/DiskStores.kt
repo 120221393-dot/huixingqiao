@@ -15,6 +15,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.decodeFromStream
 import kotlinx.serialization.json.encodeToJsonElement
 import java.io.BufferedInputStream
@@ -1005,9 +1006,10 @@ class RawTrafficStore(private val dir: File, private val config: () -> GatewayCo
 
     suspend fun save(entry: CapturedTraffic): String? = save(entry, null)
 
-    internal suspend fun saveStaged(entry: CapturedTraffic): String? = save(entry, stagedRequest(entry.summary.id))
+    internal suspend fun saveStaged(entry: CapturedTraffic, wireBodies: List<JsonArray> = emptyList()): String? =
+        save(entry, stagedRequest(entry.summary.id), wireBodies)
 
-    private suspend fun save(entry: CapturedTraffic, staged: File?): String? = withContext(Dispatchers.IO) {
+    private suspend fun save(entry: CapturedTraffic, staged: File?, wireBodies: List<JsonArray> = emptyList()): String? = withContext(Dispatchers.IO) {
         try {
             synchronized(lock) {
                 val settings = config()
@@ -1022,7 +1024,7 @@ class RawTrafficStore(private val dir: File, private val config: () -> GatewayCo
                     val json = gatewayJson.encodeToJsonElement(entry.copy(summary = initialSummary))
                     CaptureQuotaStream(temp.outputStream(), budget).bufferedWriter().use { output ->
                         staged?.takeIf { it.isFile }?.bufferedReader().use { body ->
-                            writeCaptureJson(json, { output.write(it) }, requestBody = body)
+                            writeCaptureJson(json, { output.write(it) }, requestBody = body, wireBodies = wireBodies)
                         }
                     }
                     val bytes = temp.length()
@@ -1057,6 +1059,17 @@ class RawTrafficStore(private val dir: File, private val config: () -> GatewayCo
         runCatching { source.inputStream().use { it.readPreview(context::ensureActive) } }.getOrNull()?.let {
             it.copy(traffic = it.traffic.copy(summary = normalize(it.traffic.summary, id, source)))
         }
+    }
+
+    suspend fun exportWireRequest(id: String, roundIndex: Int, destination: () -> Writer): Boolean = withContext(Dispatchers.IO) {
+        val source = file(id) ?: return@withContext false
+        val context = currentCoroutineContext()
+        val input = try { source.inputStream() } catch (_: FileNotFoundException) { return@withContext false }
+        input.use {
+            val reader = it.openWireBody(roundIndex, context::ensureActive) ?: return@withContext false
+            destination().use { writer -> reader.copyTo(writer) }
+        }
+        true
     }
 
     suspend fun exportClientRequest(

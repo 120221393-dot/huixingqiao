@@ -245,6 +245,9 @@ class LocalGatewayTest {
             val detail = assertNotNull(service.captures.detail(id))
             assertEquals(id, detail.summary.id)
             assertEquals(body, detail.clientRequestBody)
+            assertTrue(-1 in preview.truncatedWireIndices)
+            assertContains(detail.upstreamWireBody, image)
+            assertContains(detail.upstreamWireBody, "<redacted_signature>")
         }
     }
 
@@ -324,6 +327,29 @@ class LocalGatewayTest {
             assertEquals(403, service.request("/v1/chat/completions", chat).statusCode())
             assertEquals(403, service.request("/v1/chat/completions", chat).statusCode())
             assertEquals(1, service.upstreamRequests.get())
+        }
+    }
+
+    @Test fun cooldownReportsEarliestWaitAndKeepsNumericRetryAfter() = runBlocking {
+        val accounts = listOf("first", "second").map { Account(label = it, signedIn = true) }
+        fixture(accounts) { service ->
+            val now = System.currentTimeMillis()
+            accounts.forEachIndexed { index, account ->
+                val wait = if (index == 0) 43_200_000L else 38_855_000L
+                service.state.updateAccount(account.id) {
+                    it.copy(cooldowns = mapOf("gemini-4-neon" to Cooldown(now + wait)))
+                }
+            }
+            for ((path, body) in listOf(
+                "/v1/chat/completions" to chat,
+                "/v1beta/models/pg-gemini-4-neon:streamGenerateContent" to """{"contents":[{"parts":[{"text":"hi"}]}]}""",
+            )) {
+                val reply = service.request(path, body)
+                assertEquals(429, reply.statusCode())
+                assertContains(reply.body(), "10 小时 48 分钟后重试")
+                assertTrue(reply.headers().firstValue("Retry-After").orElseThrow().toLong() in 38_821L..38_855L)
+            }
+            assertEquals(0, service.upstreamRequests.get())
         }
     }
 
@@ -785,6 +811,30 @@ class LocalGatewayTest {
             }
         } finally {
             releaseUpstreamEof.countDown()
+        }
+    }
+
+    @Test fun logsIncludeTierFailureAndInterruptedGenerationWithMatchingRequestId() = runBlocking {
+        val account = Account(label = "diagnostic", signedIn = true, tier = AccountTier.ULTRA)
+        fixture(
+            listOf(account),
+            benefitTierReply = { 503 to """{"error":{"message":"private-raw-body"}}""" },
+            onGenerationExchange = { exchange -> exchange.close(); true },
+        ) { service ->
+            val tier = service.gateway.logs.latest.value.first { "GetAiStudioBenefitTier" in it.message }
+            assertTrue(account.id.take(6) in tier.message && "HTTP 503" in tier.message)
+            assertFalse("private-raw-body" in tier.message)
+            assertEquals(AccountTier.ULTRA, service.state.account(account.id)?.tier)
+            val reply = service.request("/v1/chat/completions",
+                """{"model":"pg-gemini-4-neon","messages":[{"role":"user","content":"private-prompt"}]}""")
+            assertEquals(502, reply.statusCode())
+            val network = service.gateway.logs.latest.value.single {
+                it.category == "UpstreamNet" && "GenerateContent" in it.message
+            }.message
+            val record = service.invocations.visible.value.values.single()
+            assertTrue(record.id in network && account.id.take(6) in network, network)
+            assertTrue("等待上游响应头" in network && "taskMs=" in network, network)
+            assertFalse("private-prompt" in network || service.key in network)
         }
     }
 
@@ -1540,6 +1590,58 @@ class LocalGatewayTest {
         fixture(listOf(relogin)) { service ->
             service.state.updateAccount(relogin.id) { it.copy(loginRequired = true) }
             assertEquals(503, service.request("/v1/chat/completions", chat).statusCode())
+        }
+    }
+
+    @Test fun unsupportedFileUriReturns400AndUnauthorizedClientPreservesAccounts() = runBlocking {
+        val oauth401 = ")]}'\n" +
+            """[,[16,"OAuth error: unauthorized_client.",[["type.googleapis.com/google.internal.alkali.applications.makersuite.v1.AiStudioErrorDetails",[null,[]]]]]]"""
+        val a1 = Account(label = "acc-1", signedIn = true)
+        val a2 = Account(label = "acc-2", signedIn = true)
+        var triggerOAuth = false
+
+        fixture(
+            listOf(a1, a2),
+            generationReply = { _ ->
+                if (triggerOAuth) 401 to oauth401
+                else 200 to batch(frame("ok", 1, Usage(10, 2, 0, 0, 0, 12)))
+            },
+        ) { service ->
+            val initialCalls = service.upstreamRequests.get()
+
+            // 1. External Discord/Files file_data and external OpenAI image_url return 400 locally.
+            for ((path, badBody) in listOf(
+                "/v1beta/models/pg-gemini-4-neon:generateContent" to
+                    """{"contents":[{"role":"user","parts":[{"text":"hi"},{"file_data":{"mime_type":"image/webp","file_uri":"https://media.discordapp.net/attachments/1/2/a.png?format=webp"}}]}]}""",
+                "/v1beta/models/pg-gemini-4-neon:generateContent" to
+                    """{"contents":[{"role":"user","parts":[{"fileData":{"mimeType":"image/png","fileUri":"https://generativelanguage.googleapis.com/v1beta/files/abc"}}]}]}""",
+                "/v1/chat/completions" to
+                    """{"model":"pg-gemini-4-neon","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://media.discordapp.net/attachments/1/2/a.png"}}]}]}""",
+            )) {
+                val resp = service.request(path, badBody)
+                assertEquals(400, resp.statusCode())
+            }
+            assertEquals(initialCalls, service.upstreamRequests.get())
+
+            // 2. YouTube file_data remains allowed.
+            val ytResp = service.request(
+                "/v1beta/models/pg-gemini-4-neon:generateContent",
+                """{"contents":[{"role":"user","parts":[{"text":"watch"},{"file_data":{"mime_type":"video/mp4","file_uri":"https://www.youtube.com/watch?v=dQw4w9WgXcQ"}}]}]}""",
+            )
+            assertEquals(200, ytResp.statusCode())
+
+            // 3. Upstream 401 "OAuth error: unauthorized_client." returns 400 in 1 attempt without marking
+            // either account loginRequired or incrementing failure count / failing over across the pool.
+            val beforeOAuthCalls = service.upstreamRequests.get()
+            triggerOAuth = true
+            val oauthResp = service.request("/v1/chat/completions", chat)
+            assertEquals(400, oauthResp.statusCode())
+            assertTrue(oauthResp.body().contains("unauthorized_client"))
+            assertEquals(beforeOAuthCalls + 1, service.upstreamRequests.get())
+            for (acc in service.state.snapshot.accounts) {
+                assertFalse(acc.loginRequired, "Account ${acc.label} should not be marked loginRequired")
+            }
+            assertTrue(service.gateway.logs.latest.value.any { "[acc-1] 检测到等级：" in it.message })
         }
     }
 

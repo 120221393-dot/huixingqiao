@@ -1028,8 +1028,8 @@ class ModelQuotaStore(private val file: File? = null) {
             }
 
             when (m) {
-                "gemini-4-argon", "gemini-4-neon" ->
-                    return pick(0 to 0L, 50 to 15_000_000L, 150 to 20_000_000L)
+                "gemini-4-neon" ->
+                    return pick(0 to 0L, 50 to 15_000_000L, 100 to 15_000_000L)
                 "gemini-4-carbon" ->
                     return pick(0 to 0L, 0 to 0L, 150 to 20_000_000L)
                 "gemini-4-hydrogen" ->

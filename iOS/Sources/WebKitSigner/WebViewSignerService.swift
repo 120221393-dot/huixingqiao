@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import WebKit
+import UIKit
 
 @MainActor
 final class AccountSignerInstance: NSObject, ObservableObject {
@@ -146,7 +147,7 @@ final class AccountSignerInstance: NSObject, ObservableObject {
                 if session.hasSAPISID {
                     switch signerMode {
                     case .waaBridge:
-                        try await prepareWAABridge(forceReset: false, reloadShell: false)
+                        try await prepareWAABridge(forceReset: false, reloadShell: false, reason: .warmup)
                     case .fullPage:
                         try loadPage()
                     }
@@ -156,7 +157,7 @@ final class AccountSignerInstance: NSObject, ObservableObject {
             } catch {
                 if isNetworkingEnabled, !Task.isCancelled {
                     lastStatusMessage = error.localizedDescription
-                    logger.warn("Session", lastStatusMessage)
+                    logger.warn("Session", "[\(accountID.uuidString.prefix(6))] 预热失败：\(lastStatusMessage)")
                 }
             }
         }
@@ -438,7 +439,7 @@ final class AccountSignerInstance: NSObject, ObservableObject {
                 switch signerMode {
                 case .waaBridge:
                     logger.info("Session", "[\(requestID)] 重建 WAA 桥接并刷新会话")
-                    try await prepareWAABridge(forceReset: true, reloadShell: true)
+                    try await prepareWAABridge(forceReset: true, reloadShell: true, reason: .refresh, requestID: requestID)
                 case .fullPage:
                     logger.info("Session", "[\(requestID)] 重载账号网页并刷新会话")
                     try await preparePage(forceReset: true, reloadPage: true)
@@ -454,9 +455,9 @@ final class AccountSignerInstance: NSObject, ObservableObject {
                 let expired = waaExpiresAt.map { Date() >= $0 } ?? true
                 do {
                     if !isSignerReady || expired {
-                        try await prepareWAABridge(forceReset: false, reloadShell: false)
+                        try await prepareWAABridge(forceReset: false, reloadShell: false, reason: .beforeSigning, requestID: requestID)
                     }
-                    return try await signWAABridge(digest, promptSample: promptSample)
+                    return try await signWAABridge(digest, promptSample: promptSample, requestID: requestID)
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch let error as URLError {
@@ -471,8 +472,8 @@ final class AccountSignerInstance: NSObject, ObservableObject {
                     }
                     try requireNetworking()
                     logger.warn("Session", "[\(requestID)] WAA 签名异常，重建空壳后重试：\(error.localizedDescription)")
-                    try await prepareWAABridge(forceReset: true, reloadShell: true)
-                    return try await signWAABridge(digest, promptSample: promptSample)
+                    try await prepareWAABridge(forceReset: true, reloadShell: true, reason: .rebuild, requestID: requestID)
+                    return try await signWAABridge(digest, promptSample: promptSample, requestID: requestID)
                 }
             case .fullPage:
                 if !isSignerReady {
@@ -549,19 +550,29 @@ final class AccountSignerInstance: NSObject, ObservableObject {
         await syncCookiesFromStore()
     }
 
-    private func prepareWAABridge(forceReset: Bool, reloadShell: Bool) async throws {
+    private enum WAAPreparation: String {
+        case warmup = "预热"
+        case refresh = "刷新"
+        case beforeSigning = "签名前准备"
+        case rebuild = "异常重建"
+    }
+
+    private func prepareWAABridge(
+        forceReset: Bool, reloadShell: Bool, reason: WAAPreparation = .refresh, requestID: String? = nil
+    ) async throws {
         try requireNetworking()
         guard session.hasSAPISID else { throw SignerError.notLoggedIn }
         isBootstrapping = true
         defer { isBootstrapping = false }
         lastStatusMessage = "正在初始化 WAA 桥接..."
 
+        let diagnostics = UpstreamDiagnostics(accountID: accountID, requestID: requestID)
+        let network = WAANetworkClient(diagnostics: diagnostics)
+        logger.debug("Session", "\(diagnostics.prefix) 开始准备 WAA 桥接（\(reason.rawValue)）")
         var refreshMaterial: (hash: String, previousSnapshot: String)?
         if !forceReset, !reloadShell, waaShellLoaded, isSignerReady, let currentDigest = waaScriptDigest {
-            if let raw = try? await callPage(
-                WAAShellBridge.snapshotScript,
-                arguments: ["digest": "", "promptSample": ""],
-                timeout: .seconds(15)
+            if let raw = try? await callWAAScript(
+                .renew, diagnostics: diagnostics, arguments: ["digest": "", "promptSample": ""]
             ), let snap = raw as? String, !snap.isEmpty {
                 refreshMaterial = (currentDigest, snap)
             }
@@ -590,7 +601,7 @@ final class AccountSignerInstance: NSObject, ObservableObject {
                 waaVisitID = WAAProtocol.makeVisitToken()
             }
             do {
-                let pageMeta = try await WAANetworkClient.shared.fetchPageMetadata(
+                let pageMeta = try await network.fetchPageMetadata(
                     session: session, userAgent: Self.safariUserAgent, onResponseCookies: onResponseCookies
                 )
                 try requireNetworking()
@@ -627,7 +638,7 @@ final class AccountSignerInstance: NSObject, ObservableObject {
             var pendingAcceptTermsBody: Data?
             var pendingLoggingHeaders: [String: Any] = ["x-aistudio-visit-id": waaVisitID]
             do {
-                let logCtx = try await WAANetworkClient.shared.fetchLoggingContext(
+                let logCtx = try await network.fetchLoggingContext(
                     session: session,
                     apiKey: effectiveAPIKey,
                     visitID: waaVisitID,
@@ -662,7 +673,7 @@ final class AccountSignerInstance: NSObject, ObservableObject {
 
             if let acceptBody = pendingAcceptTermsBody {
                 do {
-                    _ = try await WAANetworkClient.shared.submitAcceptTerms(
+                    _ = try await network.submitAcceptTerms(
                         session: session,
                         apiKey: effectiveAPIKey,
                         visitID: waaVisitID,
@@ -708,7 +719,7 @@ final class AccountSignerInstance: NSObject, ObservableObject {
         ) async throws -> (challenge: WAASessionChallenge, interpreterSource: String) {
             let challengeResult: (challenge: WAASessionChallenge, responseHeaders: [String: String])
             do {
-                challengeResult = try await WAANetworkClient.shared.createChallenge(
+                challengeResult = try await network.createChallenge(
                     session: session,
                     refresh: refresh,
                     userAgent: Self.safariUserAgent,
@@ -743,7 +754,7 @@ final class AccountSignerInstance: NSObject, ObservableObject {
             let challenge = challengeResult.challenge
             let interpreterSource: String
             do {
-                interpreterSource = try await WAANetworkClient.shared.loadInterpreter(
+                interpreterSource = try await network.loadInterpreter(
                     for: challenge, session: session, userAgent: Self.safariUserAgent
                 )
             } catch is CancellationError {
@@ -797,7 +808,7 @@ final class AccountSignerInstance: NSObject, ObservableObject {
             "flagBuckets": flags.buckets,
             "persistedToken": flags.persistedToken ?? ""
         ]
-        _ = try await callPage(WAAShellBridge.initVMScript, arguments: initArgs, timeout: .seconds(20))
+        _ = try await callWAAScript(.initialize, diagnostics: diagnostics, arguments: initArgs)
         try requireNetworking()
         if let pageFailure { throw pageFailure }
 
@@ -813,13 +824,61 @@ final class AccountSignerInstance: NSObject, ObservableObject {
         }
     }
 
-    private func signWAABridge(_ digest: String, promptSample: String) async throws -> (proof: String, session: StoredSession, revision: UUID?) {
+    private static var applicationState: String {
+        switch UIApplication.shared.applicationState {
+        case .active: "active"
+        case .background: "background"
+        case .inactive: "inactive"
+        @unknown default: "unknown"
+        }
+    }
+
+    private func callWAAScript(
+        _ step: WAAScriptStep, diagnostics: UpstreamDiagnostics, arguments: [String: Any]
+    ) async throws -> Any? {
+        let started = ContinuousClock.now
+        let initialState = Self.applicationState
+        let timeoutSeconds = step == .renew ? 15 : 20
+        func report(_ message: String) {
+            let duration = started.duration(to: .now).wholeMilliseconds
+            let current = Self.applicationState
+            let appState = initialState == current ? current : "\(initialState)→\(current)"
+            logger.warn("Session", "\(diagnostics.prefix) \(message) elapsedMs=\(duration) appState=\(appState)")
+        }
+
+        let raw: Any?
+        do {
+            raw = try await callPage(
+                step == .initialize ? WAAShellBridge.initVMScript : WAAShellBridge.snapshotScript,
+                arguments: arguments, timeout: .seconds(timeoutSeconds)
+            )
+        } catch SignerError.pageTimeout {
+            report("\(step.rawValue)等待 WebKit 返回超时（\(timeoutSeconds) 秒）")
+            throw SignerError.pageTimeout
+        } catch SignerError.webContentTerminated {
+            report("\(step.rawValue)期间网页进程退出")
+            throw SignerError.webContentTerminated
+        } catch {
+            if !Task.isCancelled, (error as NSError).domain == WKError.errorDomain {
+                report(step.webKitFailure(error as NSError))
+            }
+            throw error
+        }
+        if let message = step.failure(in: raw) {
+            report(message)
+            throw SignerError.jsFailure(message)
+        }
+        return raw
+    }
+
+    private func signWAABridge(
+        _ digest: String, promptSample: String, requestID: String
+    ) async throws -> (proof: String, session: StoredSession, revision: UUID?) {
         try requireNetworking()
         guard session.hasSAPISID else { throw SignerError.notLoggedIn }
-        let raw = try await callPage(
-            WAAShellBridge.snapshotScript,
-            arguments: ["digest": digest, "promptSample": promptSample],
-            timeout: .seconds(20)
+        let raw = try await callWAAScript(
+            .sign, diagnostics: UpstreamDiagnostics(accountID: accountID, requestID: requestID),
+            arguments: ["digest": digest, "promptSample": promptSample]
         )
         try requireNetworking()
         if let pageFailure { throw pageFailure }

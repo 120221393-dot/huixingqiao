@@ -262,6 +262,7 @@ final class HTTP2UpstreamTransport: @unchecked Sendable {
         _ request: URLRequest,
         for accountID: UUID,
         revision: UUID?,
+        requestID: String,
         onResponseHeaders: @escaping @Sendable (Int, [String: String]) -> Void,
         fallback: (@Sendable () -> AsyncThrowingStream<Data, Error>)? = nil
     ) -> AsyncThrowingStream<Data, Error>? {
@@ -287,12 +288,13 @@ final class HTTP2UpstreamTransport: @unchecked Sendable {
             requestHeaders: request.allHTTPHeaderFields ?? [:],
             bodyCount: body.count
         )
-        let endpointName = url.lastPathComponent
+        let endpointName = UpstreamDiagnostics.Endpoint.generate.rawValue
+        let diagnostics = UpstreamDiagnostics(accountID: accountID, requestID: requestID)
         let streamTimeoutSeconds: TimeInterval = request.timeoutInterval > 0 ? request.timeoutInterval : 1_800
         let timeoutSecondsInt = max(1, Int(ceil(streamTimeoutSeconds)))
 
         return AsyncThrowingStream { continuation in
-            let stateBox = StreamCancelBox()
+            let stateBox = StreamCancelBox(diagnostics: diagnostics)
             let driver = Task.detached(priority: .userInitiated) { [weak self] in
                 guard let self else {
                     continuation.finish(throwing: CancellationError())
@@ -322,13 +324,15 @@ final class HTTP2UpstreamTransport: @unchecked Sendable {
 
                     // Send HTTP/2 HEADERS + DATA frames on the stream channel.
                     try await Self.writeRequest(headers: headerPairs, body: body, on: streamChannel)
+                    stateBox.didSend()
                 } catch is CancellationError {
                     if !stateBox.isTerminated {
                         continuation.finish(throwing: CancellationError())
                     }
                 } catch HTTP2UpstreamError.nonHTTP2Negotiated(let proto) {
                     if let fallback {
-                        self.logger.debug("UpstreamNet", "代理未启用 HTTP/2（\(proto)），已切换兼容连接")
+                        stateBox.progress = .fallback
+                        self.logger.debug("UpstreamNet", "\(diagnostics.prefix) 代理未启用 HTTP/2（\(proto)），已切换兼容连接")
                         do {
                             for try await chunk in fallback() {
                                 try Task.checkCancellation()
@@ -348,7 +352,7 @@ final class HTTP2UpstreamTransport: @unchecked Sendable {
                         let elapsedMs = Int(started.duration(to: .now).wholeMilliseconds)
                         self.logger.debug(
                             "UpstreamNet",
-                            "上游连接中断 endpoint=\(endpointName) reused=\(reused) elapsedMs=\(elapsedMs) err=\(error.localizedDescription)"
+                            "\(diagnostics.prefix) 上游连接中断（\(stateBox.progress.rawValue)） endpoint=\(endpointName) reused=\(reused) elapsedMs=\(elapsedMs) err=\(error.localizedDescription)"
                         )
                         continuation.finish(throwing: error)
                     }
@@ -364,7 +368,7 @@ final class HTTP2UpstreamTransport: @unchecked Sendable {
                 if stateBox.triggerTimeout(continuation: continuation, error: timeoutError) {
                     self?.logger.warn(
                         "UpstreamNet",
-                        "上游等待响应超时（\(endpointName)，超过 \(timeoutSecondsInt) 秒）"
+                        "\(diagnostics.prefix) 上游传输超时（\(stateBox.progress.rawValue)） endpoint=\(endpointName) timeoutSec=\(timeoutSecondsInt)"
                     )
                     driver.cancel()
                 }
@@ -585,8 +589,9 @@ final class HTTP2UpstreamTransport: @unchecked Sendable {
 
         let capturedConnConfig = connConfig
         let capturedStreamConfig = streamConfig
+        let diagnostics = UpstreamDiagnostics(accountID: key.accountID)
         let pingHandler = HTTP2PingKeepaliveHandler(
-            host: key.host,
+            host: key.host, diagnostics: diagnostics,
             pingInterval: pingInterval,
             pingAckTimeout: pingAckTimeout
         )
@@ -667,7 +672,7 @@ final class HTTP2UpstreamTransport: @unchecked Sendable {
             pooled.retire(cancelInFlight: false)
             self.removeConnection(pooled)
         }
-        logger.debug("UpstreamNet", "已建立上游纯 TCP HTTP/2 连接 host=\(key.host) ping=30s")
+        logger.debug("UpstreamNet", "\(diagnostics.prefix) 已建立上游纯 TCP HTTP/2 连接 host=\(key.host) ping=30s")
         return pooled
     }
 
@@ -813,6 +818,31 @@ final class HTTP2UpstreamTransport: @unchecked Sendable {
     // MARK: - Internal Supporting Boxes & Handlers
 
     private final class StreamCancelBox: @unchecked Sendable {
+        enum Progress: String {
+            case opening = "建立 HTTP/2 连接或打开流"
+            case sending = "发送请求"
+            case waiting = "等待上游首字节"
+            case receiving = "接收上游响应"
+            case fallback = "已切换 URLSession"
+        }
+
+        let diagnostics: UpstreamDiagnostics
+        private var currentProgress = Progress.opening
+
+        init(diagnostics: UpstreamDiagnostics) { self.diagnostics = diagnostics }
+
+        var progress: Progress {
+            get { lock.withLock { currentProgress } }
+            set { lock.withLock { currentProgress = newValue } }
+        }
+
+        func didSend() {
+            lock.withLock {
+                // A server can send an early response while the request is still being written.
+                if currentProgress == .sending { currentProgress = .waiting }
+            }
+        }
+
         private let lock = NSLock()
         private var terminated = false
         private var channel: Channel?
@@ -825,6 +855,7 @@ final class HTTP2UpstreamTransport: @unchecked Sendable {
             lock.withLock {
                 if terminated { return false }
                 self.channel = channel
+                if currentProgress == .opening { currentProgress = .sending }
                 return true
             }
         }
@@ -871,6 +902,7 @@ final class HTTP2UpstreamTransport: @unchecked Sendable {
         typealias OutboundOut = HTTP2Frame
 
         private let host: String
+        private let diagnostics: UpstreamDiagnostics
         private let pingInterval: TimeAmount
         private let pingAckTimeout: TimeAmount
         private var pingCounter: UInt64 = 0
@@ -879,7 +911,8 @@ final class HTTP2UpstreamTransport: @unchecked Sendable {
         private var ackTimeoutTask: Scheduled<Void>?
         var onConnectionDead: (@Sendable () -> Void)?
 
-        init(host: String, pingInterval: TimeAmount, pingAckTimeout: TimeAmount) {
+        init(host: String, diagnostics: UpstreamDiagnostics, pingInterval: TimeAmount, pingAckTimeout: TimeAmount) {
+            self.diagnostics = diagnostics
             self.host = host
             self.pingInterval = pingInterval
             self.pingAckTimeout = pingAckTimeout
@@ -911,7 +944,7 @@ final class HTTP2UpstreamTransport: @unchecked Sendable {
                 self.ackTimeoutTask?.cancel()
                 self.ackTimeoutTask = channel.eventLoop.scheduleTask(in: ackTimeout) { [weak self] in
                     guard let self, self.pendingPingPayload == payload else { return }
-                    DiagnosticLogger.shared.warn("UpstreamNet", "上游 HTTP/2 PING 超时，正在关闭并重建连接 host=\(self.host)")
+                    DiagnosticLogger.shared.warn("UpstreamNet", "\(self.diagnostics.prefix) 上游 HTTP/2 PING 超时，正在关闭并重建连接 host=\(self.host)")
                     self.onConnectionDead?()
                     channel.close(promise: nil)
                 }
@@ -1007,6 +1040,7 @@ final class HTTP2UpstreamTransport: @unchecked Sendable {
                     if !setCookies.isEmpty {
                         headerMap["Set-Cookie"] = setCookies.joined(separator: ", ")
                     }
+                    stateBox.progress = .receiving
                     onResponseHeaders(statusCode, headerMap)
                 }
                 if headerPayload.endStream {
@@ -1066,7 +1100,7 @@ final class HTTP2UpstreamTransport: @unchecked Sendable {
                 let elapsedMs = Int(started.duration(to: .now).wholeMilliseconds)
                 DiagnosticLogger.shared.debug(
                     "UpstreamNet",
-                    "上游连接流中断 endpoint=\(endpointName) reused=\(reusedConnection) elapsedMs=\(elapsedMs) err=\(error.localizedDescription)"
+                    "\(stateBox.diagnostics.prefix) 上游连接流中断（\(stateBox.progress.rawValue)） endpoint=\(endpointName) reused=\(reusedConnection) elapsedMs=\(elapsedMs) err=\(error.localizedDescription)"
                 )
             }
             continuation.finish(throwing: error)

@@ -152,6 +152,30 @@ final class ProtocolRegressionTests: XCTestCase {
         XCTAssertTrue(session.effectiveCookies().isEmpty)
     }
 
+    func testWebLoginExitConfirmationOnlyProtectsUnsavedSessions() {
+        var session = StoredSession()
+        XCTAssertEqual(WebLoginSaveState(session: session, existing: nil), .signedOut)
+        session.cookies = [AuthCookieRecord(name: "SAPISID", value: "first")]
+        session.email = "one@example.com"
+        XCTAssertEqual(WebLoginSaveState(session: session, existing: nil), .unsaved)
+
+        var account = AccountProfile(id: UUID(), label: "Account")
+        account.session = session
+        session.cookies.append(AuthCookieRecord(name: "SIDCC", value: "rotated"))
+        XCTAssertEqual(WebLoginSaveState(session: session, existing: account), .saved)
+        session.authUserIndex = "1"
+        XCTAssertEqual(WebLoginSaveState(session: session, existing: account), .unsaved)
+        session.authUserIndex = "0"
+        session.email = "two@example.com"
+        XCTAssertEqual(WebLoginSaveState(session: session, existing: account), .unsaved)
+        session = account.session
+        session.cookies = [AuthCookieRecord(name: "SAPISID", value: "second")]
+        XCTAssertEqual(WebLoginSaveState(session: session, existing: account), .unsaved)
+        account.loginRequired = true
+        XCTAssertEqual(WebLoginSaveState(session: account.session, existing: account), .unsaved)
+        XCTAssertEqual(WebLoginSaveState(session: StoredSession(), existing: account), .signedOut)
+    }
+
     func testFirstSignerMetadataPreservesCredentialRevision() {
         var imported = StoredSession()
         imported.cookies = [AuthCookieRecord(name: "SAPISID", value: "session")]
@@ -272,5 +296,25 @@ final class ProtocolRegressionTests: XCTestCase {
         // Genuinely invalid JSON still throws.
         XCTAssertThrowsError(try JSONValue.parse(Data(#"{"bad": "\uZZZZ"}"#.utf8)))
         XCTAssertThrowsError(try JSONValue.parse(Data("{broken".utf8)))
+    }
+
+    func testUnsupportedFileURIAndExternalImageURLReturn400WhileAllowingYouTube() throws {
+        let spec = try XCTUnwrap(PlaygroundModelCatalog.resolve("pg-gemini-4-neon"))
+
+        let discordGemini = try JSONValue.parse(Data(
+            #"{"contents":[{"role":"user","parts":[{"text":"hi"},{"file_data":{"mime_type":"image/webp","file_uri":"https://media.discordapp.net/attachments/1/2/img.png?format=webp"}}]}]}"#.utf8
+        ))
+        XCTAssertThrowsError(try APIConverters.prepareNativeGeminiRequest(discordGemini, spec: spec))
+
+        let discordOpenAI = try JSONValue.parse(Data(
+            #"{"model":"pg-gemini-4-neon","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://media.discordapp.net/attachments/1/2/img.png"}}]}]}"#.utf8
+        ))
+        XCTAssertThrowsError(try APIConverters.openAIToGeminiRequest(discordOpenAI, spec: spec))
+
+        let youtubeGemini = try JSONValue.parse(Data(
+            #"{"contents":[{"role":"user","parts":[{"text":"watch"},{"file_data":{"mime_type":"video/mp4","file_uri":"https://www.youtube.com/watch?v=dQw4w9WgXcQ"}}]}]}"#.utf8
+        ))
+        let normalizedYT = try APIConverters.prepareNativeGeminiRequest(youtubeGemini, spec: spec)
+        XCTAssertEqual(normalizedYT["contents"]?[0]?["parts"]?[1]?["fileData"]?["fileUri"]?.stringValue, "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
     }
 }

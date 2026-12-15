@@ -45,6 +45,8 @@ import java.security.UnrecoverableKeyException
 import java.util.concurrent.atomic.AtomicBoolean
 
 class BridgeApplication : Application() {
+    // Measured on the main thread. A running foreground service does not imply a visible UI.
+    internal var startedActivities = 0
     val runtime: BridgeRuntime by lazy { BridgeRuntime(this) }
 }
 
