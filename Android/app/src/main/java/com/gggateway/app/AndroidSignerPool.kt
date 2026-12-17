@@ -341,7 +341,7 @@ class AndroidSignerPool(
                     current.copy(
                         email = info.email.ifBlank { current.email },
                         authUser = info.authUser ?: current.authUser,
-                        tier = if (info.detectedTier != AccountTier.UNKNOWN) info.detectedTier else current.tier,
+                        tier = current.tier.mergingHeaderTier(info.detectedTier),
                     )
                 }
                 checkUsable(account)
@@ -429,7 +429,7 @@ class AndroidSignerPool(
                         it.copy(
                             email = metadata.email.ifBlank { it.email },
                             authUser = metadata.authUser ?: it.authUser,
-                            tier = if (metadata.detectedTier != AccountTier.UNKNOWN) metadata.detectedTier else it.tier,
+                            tier = it.tier.mergingHeaderTier(metadata.detectedTier),
                         )
                     }
                     setStatus(account.id, if (page.mode == SignerMode.WAA_BRIDGE) "WAA 已就绪" else "已连接")

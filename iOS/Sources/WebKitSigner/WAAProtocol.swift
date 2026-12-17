@@ -309,27 +309,42 @@ enum WAAProtocol {
         )
     }
 
-    static func mergeCookies(_ incoming: [HTTPCookie], into existing: [AuthCookieRecord]) -> [AuthCookieRecord] {
+    static func normalizedCookieDomainKey(_ raw: String) -> String {
+        var domain = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        while domain.hasPrefix(".") { domain.removeFirst() }
+        while domain.hasSuffix(".") { domain.removeLast() }
+        return domain
+    }
+
+    static func mergeCookies(_ incoming: [HTTPCookie], into existing: [AuthCookieRecord], now: Date = Date()) -> [AuthCookieRecord] {
         guard !incoming.isEmpty else { return existing }
         func key(for record: AuthCookieRecord) -> String {
-            let domain = record.domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let domain = normalizedCookieDomainKey(record.domain)
             let trimmedPath = record.path.trimmingCharacters(in: .whitespacesAndNewlines)
             let path = trimmedPath.isEmpty ? "/" : (trimmedPath.hasPrefix("/") ? trimmedPath : "/" + trimmedPath)
             return "\(domain)|\(path)|\(record.name)"
         }
         var byKey: [String: AuthCookieRecord] = [:]
         var order: [String] = []
+        var seenInOrder: Set<String> = []
         for record in existing {
             let k = key(for: record)
-            if byKey[k] == nil { order.append(k) }
-            byKey[k] = record
+            if let prev = byKey[k] {
+                let prevUsable = prev.isUsable(at: now)
+                let curUsable = record.isUsable(at: now)
+                if curUsable && (!prevUsable || (record.expiresAt ?? -.infinity) >= (prev.expiresAt ?? -.infinity)) {
+                    byKey[k] = record
+                }
+            } else {
+                if seenInOrder.insert(k).inserted { order.append(k) }
+                byKey[k] = record
+            }
         }
-        let now = Date()
         for cookie in incoming {
             let record = AuthCookieRecord(httpCookie: cookie)
             let k = key(for: record)
             if record.isUsable(at: now) {
-                if byKey[k] == nil { order.append(k) }
+                if seenInOrder.insert(k).inserted { order.append(k) }
                 byKey[k] = record
             } else {
                 byKey.removeValue(forKey: k)
@@ -715,7 +730,9 @@ final class WAANetworkClient: Sendable {
                 let batch = WAACookieBatch(url: targetURL, headers: respHeaders)
                 cookieBatches.append(batch)
                 let parsedCookies = HTTPCookie.cookies(withResponseHeaderFields: respHeaders, for: targetURL)
-                workingSession.cookies = WAAProtocol.mergeCookies(parsedCookies, into: workingSession.cookies)
+                if let update = workingSession.mergingResponseCookies(parsedCookies) {
+                    workingSession.cookies = update.merged
+                }
                 await onResponseCookies?(batch)
             }
 

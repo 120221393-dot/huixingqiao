@@ -237,12 +237,12 @@ final class ModelQuotaStore: ObservableObject {
 
     nonisolated static func builtInCap(for upstreamModel: String, tier: AccountTier) -> ModelQuotaCap {
         let m = PlaygroundModelCatalog.canonicalUpstreamModel(upstreamModel).lowercased()
-        let effectiveTier: AccountTier = (tier == .pro || tier == .ultra) ? tier : .free
+        let effectiveTier = tier.quotaTier
 
         func pick(free: (Int, Int), pro: (Int, Int), ultra: (Int, Int)) -> ModelQuotaCap {
             switch effectiveTier {
-            case .ultra: return ModelQuotaCap(maxRequests: ultra.0, maxTokens: ultra.1)
-            case .pro: return ModelQuotaCap(maxRequests: pro.0, maxTokens: pro.1)
+            case .ultra, .ultraTrial: return ModelQuotaCap(maxRequests: ultra.0, maxTokens: ultra.1)
+            case .pro, .proTrial: return ModelQuotaCap(maxRequests: pro.0, maxTokens: pro.1)
             case .free, .unknown: return ModelQuotaCap(maxRequests: free.0, maxTokens: free.1)
             }
         }
@@ -271,13 +271,13 @@ final class ModelQuotaStore: ObservableObject {
 
     func baselineCap(for upstreamModel: String, tier: AccountTier) -> ModelQuotaCap {
         let canonical = PlaygroundModelCatalog.canonicalUpstreamModel(upstreamModel)
-        let effectiveTier: AccountTier = (tier == .pro || tier == .ultra) ? tier : .free
+        let effectiveTier = tier.quotaTier
         return Self.builtInCap(for: canonical, tier: effectiveTier)
     }
 
     func cap(for upstreamModel: String, tier: AccountTier) -> ModelQuotaCap {
         let canonical = PlaygroundModelCatalog.canonicalUpstreamModel(upstreamModel)
-        let effectiveTier: AccountTier = (tier == .pro || tier == .ultra) ? tier : .free
+        let effectiveTier = tier.quotaTier
         if let override = state.overrides[effectiveTier.rawValue]?[canonical] {
             return override.normalized()
         }
@@ -289,7 +289,7 @@ final class ModelQuotaStore: ObservableObject {
 
     func isModified(upstreamModel: String, tier: AccountTier) -> Bool {
         let canonical = PlaygroundModelCatalog.canonicalUpstreamModel(upstreamModel)
-        let effectiveTier: AccountTier = (tier == .pro || tier == .ultra) ? tier : .free
+        let effectiveTier = tier.quotaTier
         return cap(for: canonical, tier: effectiveTier) != baselineCap(for: canonical, tier: effectiveTier)
     }
 
@@ -300,7 +300,7 @@ final class ModelQuotaStore: ObservableObject {
     func setCap(_ newCap: ModelQuotaCap, for upstreamModel: String, tier: AccountTier) {
         let canonical = PlaygroundModelCatalog.canonicalUpstreamModel(upstreamModel)
         guard !canonical.isEmpty, !PlaygroundModelCatalog.isExcludedAlias(canonical) else { return }
-        let effectiveTier: AccountTier = (tier == .pro || tier == .ultra) ? tier : .free
+        let effectiveTier = tier.quotaTier
         let clamped = newCap.normalized()
         let base = baselineCap(for: canonical, tier: effectiveTier)
         var next = state
@@ -322,7 +322,7 @@ final class ModelQuotaStore: ObservableObject {
 
     func restoreDefault(for upstreamModel: String, tier: AccountTier) {
         let canonical = PlaygroundModelCatalog.canonicalUpstreamModel(upstreamModel)
-        let effectiveTier: AccountTier = (tier == .pro || tier == .ultra) ? tier : .free
+        let effectiveTier = tier.quotaTier
         var next = state
         next.importedBaseline[effectiveTier.rawValue]?.removeValue(forKey: canonical)
         if next.importedBaseline[effectiveTier.rawValue]?.isEmpty == true {
