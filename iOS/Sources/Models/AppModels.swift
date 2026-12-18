@@ -758,7 +758,8 @@ enum PlaygroundModelCatalog {
         BaseSpec(displayModel: "pg-gemini-3.8-flash", upstreamModel: "gemini-3.8-flash", baseModelID: 3008),
         BaseSpec(displayModel: "pg-gemini-4-carbon", upstreamModel: "gemini-4-carbon", baseModelID: 3010),
         BaseSpec(displayModel: "pg-gemini-4-hydrogen", upstreamModel: "gemini-4-hydrogen", baseModelID: 3011),
-        BaseSpec(displayModel: "pg-gemini-4-neon", upstreamModel: "gemini-4-neon", baseModelID: 3012)
+        BaseSpec(displayModel: "pg-gemini-4-neon", upstreamModel: "gemini-4-neon", baseModelID: 3012),
+        BaseSpec(displayModel: "pg-gemini-helium", upstreamModel: "gemini-helium", baseModelID: 3013)
     ]
 
     static let thinkingSuffixes: [(suffix: String, level: String)] = [
@@ -784,6 +785,8 @@ enum PlaygroundModelCatalog {
     static func fallbackThinkingLevels(for upstreamModel: String) -> [String] {
         let lower = upstreamModel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         switch lower {
+        case "gemini-helium":
+            return ["MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"]
         case "gemini-4-hydrogen", "gemini-4-neon":
             return ["LOW", "MEDIUM", "HIGH", "XHIGH"]
         case "gemini-3-flash-preview", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.6-flash":
@@ -949,7 +952,7 @@ enum PlaygroundModelCatalog {
     private static func fallbackContinuationLimits(for model: String) -> (defaultLimit: Int64, totalLimit: Int64)? {
         switch model {
         case "gemini-4-carbon": return (32_768, 1_048_576)
-        case "gemini-4-neon", "gemini-4-hydrogen": return (65_536, 1_048_576)
+        case "gemini-4-neon", "gemini-4-hydrogen", "gemini-helium": return (65_536, 1_048_576)
         default: return nil
         }
     }

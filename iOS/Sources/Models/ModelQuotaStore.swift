@@ -252,7 +252,7 @@ final class ModelQuotaStore: ObservableObject {
             return pick(free: (0, 0), pro: (50, 15_000_000), ultra: (100, 15_000_000))
         case "gemini-4-carbon":
             return pick(free: (0, 0), pro: (0, 0), ultra: (150, 20_000_000))
-        case "gemini-4-hydrogen":
+        case "gemini-4-hydrogen", "gemini-helium":
             return pick(free: (50, 10_000_000), pro: (100, 25_000_000), ultra: (150, 35_000_000))
         case "gemini-3.1-pro-preview":
             return pick(free: (0, 0), pro: (50, 13_000_000), ultra: (100, 16_000_000))

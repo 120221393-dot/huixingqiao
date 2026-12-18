@@ -288,6 +288,7 @@ class PlaygroundClient(
                 ?: if (!catalogEntry.acceptsRequest(account, catalog.usesDefaults)) "不支持 $model" else null
         }
         for (acc in snapshotAccounts) {
+            if (!acc.enabled || (!acc.signedIn && !acc.loginRequired)) continue
             skipReason(acc, now)?.let { trace.skipped(acc.label, it) }
         }
         val candidates = state.candidates(catalog, model, now = now, excluding = { it in unsupported || signer.isEditing(it) })

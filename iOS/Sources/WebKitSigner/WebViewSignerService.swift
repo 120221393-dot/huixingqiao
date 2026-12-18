@@ -602,6 +602,10 @@ final class AccountSignerInstance: NSObject, ObservableObject {
             await self?.ingestResponseCookies(batch.headers, url: batch.url)
         }
 
+        var pendingTerms: WAAPendingTermsAcceptance?
+        var pendingTermsAPIKey = session.apiKey.isEmpty ? PlaygroundHookScript.defaultAPIKey : session.apiKey
+        var pendingLoggingHeaders: [String: Any]?
+
         if needsMetadata {
             if forceReset || reloadShell {
                 waaVisitID = WAAProtocol.makeVisitToken()
@@ -641,8 +645,8 @@ final class AccountSignerInstance: NSObject, ObservableObject {
             }
 
             let effectiveAPIKey = session.apiKey.isEmpty ? PlaygroundHookScript.defaultAPIKey : session.apiKey
-            var pendingAcceptTermsBody: Data?
-            var pendingLoggingHeaders: [String: Any] = ["x-aistudio-visit-id": waaVisitID]
+            pendingTermsAPIKey = effectiveAPIKey
+            var loggingHeaders: [String: Any] = ["x-aistudio-visit-id": waaVisitID]
             do {
                 let logCtx = try await network.fetchLoggingContext(
                     session: session,
@@ -653,9 +657,9 @@ final class AccountSignerInstance: NSObject, ObservableObject {
                 )
                 try requireNetworking()
                 if !logCtx.extensionHeader.isEmpty {
-                    pendingLoggingHeaders["x-goog-ext-519733851-bin"] = logCtx.extensionHeader
+                    loggingHeaders["x-goog-ext-519733851-bin"] = logCtx.extensionHeader
                 }
-                pendingAcceptTermsBody = logCtx.acceptTermsBody
+                pendingTerms = logCtx.pendingTerms
             } catch let error as WAAError {
                 switch error {
                 case .unsupportedRegion(let msg):
@@ -677,47 +681,19 @@ final class AccountSignerInstance: NSObject, ObservableObject {
                 logger.warn("Session", "[\(accountID.uuidString.prefix(6))] GetLoggingContext 异常：\(error.localizedDescription)")
             }
 
-            if let acceptBody = pendingAcceptTermsBody {
-                do {
-                    _ = try await network.submitAcceptTerms(
-                        session: session,
-                        apiKey: effectiveAPIKey,
-                        visitID: waaVisitID,
-                        body: acceptBody,
-                        userAgent: Self.safariUserAgent,
-                        onResponseCookies: onResponseCookies
-                    )
-                    try requireNetworking()
-                    logger.info("Session", "[\(accountID.uuidString.prefix(6))] 已自动确认 AI Studio 使用条款")
-                } catch let error as WAAError {
-                    switch error {
-                    case .unsupportedRegion(let msg):
-                        onRegionPaused?(msg)
-                        lastStatusMessage = msg
-                        throw SignerError.regionUnsupported(msg)
-                    case .verificationRequired(let msg):
-                        onVerificationRequired?(msg)
-                        lastStatusMessage = msg
-                        throw SignerError.verificationRequired(msg)
-                    case .authRequired(let msg):
-                        lastStatusMessage = msg
-                        throw SignerError.authRequired(msg)
-                    default:
-                        let detail = "自动确认 AI Studio 使用条款失败：\(error.localizedDescription)"
-                        lastStatusMessage = detail
-                        logger.warn("Session", "[\(accountID.uuidString.prefix(6))] \(detail)")
-                        throw SignerError.bootstrapping(detail)
-                    }
-                } catch {
-                    try requireNetworking()
-                    let detail = "自动确认 AI Studio 使用条款失败：\(error.localizedDescription)"
-                    lastStatusMessage = detail
-                    logger.warn("Session", "[\(accountID.uuidString.prefix(6))] \(detail)")
-                    throw SignerError.bootstrapping(detail)
+            if pendingTerms != nil {
+                isSignerReady = false
+                if session.templateHeaders["x-aistudio-visit-id"] != nil || session.templateHeaders["x-goog-ext-519733851-bin"] != nil {
+                    var cleared = session
+                    cleared.templateHeaders.removeValue(forKey: "x-aistudio-visit-id")
+                    cleared.templateHeaders.removeValue(forKey: "x-goog-ext-519733851-bin")
+                    session = cleared
+                    onSessionUpdated?(cleared)
                 }
+                pendingLoggingHeaders = loggingHeaders
+            } else {
+                applySignMetadata(["templateHeaders": loggingHeaders])
             }
-
-            applySignMetadata(["templateHeaders": pendingLoggingHeaders])
         }
 
         func fetchChallengeAndInterpreter(
@@ -817,6 +793,76 @@ final class AccountSignerInstance: NSObject, ObservableObject {
         _ = try await callWAAScript(.initialize, diagnostics: diagnostics, arguments: initArgs)
         try requireNetworking()
         if let pageFailure { throw pageFailure }
+
+        if let pendingTerms {
+            do {
+                let rawProof = try await callWAAScript(
+                    .sign, diagnostics: diagnostics,
+                    arguments: ["digest": pendingTerms.signingDigest, "promptSample": ""]
+                )
+                try requireNetworking()
+                if let pageFailure { throw pageFailure }
+                guard let termsProof = rawProof as? String, termsProof.hasPrefix("!"),
+                      let acceptBody = pendingTerms.payloadData(proof: termsProof) else {
+                    throw SignerError.jsFailure("WAA 签名结果无效")
+                }
+                _ = try await network.submitAcceptTerms(
+                    session: session,
+                    apiKey: pendingTermsAPIKey,
+                    visitID: waaVisitID,
+                    loggingExtensionHeader: pendingLoggingHeaders?["x-goog-ext-519733851-bin"] as? String,
+                    body: acceptBody,
+                    userAgent: Self.safariUserAgent,
+                    onResponseCookies: onResponseCookies
+                )
+                try requireNetworking()
+                if let pendingLoggingHeaders {
+                    applySignMetadata(["templateHeaders": pendingLoggingHeaders])
+                }
+                logger.info("Session", "[\(accountID.uuidString.prefix(6))] 已自动确认 AI Studio 使用条款")
+            } catch let error as WAAError {
+                switch error {
+                case .unsupportedRegion(let msg):
+                    onRegionPaused?(msg)
+                    lastStatusMessage = msg
+                    throw SignerError.regionUnsupported(msg)
+                case .verificationRequired(let msg):
+                    onVerificationRequired?(msg)
+                    lastStatusMessage = msg
+                    throw SignerError.verificationRequired(msg)
+                case .authRequired(let msg):
+                    lastStatusMessage = msg
+                    throw SignerError.authRequired(msg)
+                default:
+                    let detail = "自动确认 AI Studio 使用条款失败：\(error.localizedDescription)"
+                    lastStatusMessage = detail
+                    logger.warn("Session", "[\(accountID.uuidString.prefix(6))] \(detail)")
+                    throw SignerError.bootstrapping(detail)
+                }
+            } catch let error as SignerError {
+                switch error {
+                case .serviceNotRunning, .notLoggedIn, .authRequired, .verificationRequired, .regionUnsupported, .webContentTerminated:
+                    throw error
+                default:
+                    let detail = "自动确认 AI Studio 使用条款失败：\(error.localizedDescription)"
+                    lastStatusMessage = detail
+                    logger.warn("Session", "[\(accountID.uuidString.prefix(6))] \(detail)")
+                    throw SignerError.bootstrapping(detail)
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                try requireNetworking()
+                let detail = "自动确认 AI Studio 使用条款失败：\(error.localizedDescription)"
+                lastStatusMessage = detail
+                logger.warn("Session", "[\(accountID.uuidString.prefix(6))] \(detail)")
+                throw SignerError.bootstrapping(detail)
+            }
+        }
+
+        try requireNetworking()
+        if let pageFailure { throw pageFailure }
+        guard waaShellLoaded else { throw SignerError.webContentTerminated }
 
         waaScriptDigest = challenge.scriptDigest
         waaExpiresAt = Date().addingTimeInterval(WAAProtocol.vmLifetime)
@@ -1729,11 +1775,11 @@ final class WebViewSignerPool: ObservableObject {
         let upstreamModel = spec.upstreamModel
 
         let enabledLoggedIn = poolState.accounts.filter { account in
+            guard account.isEnabled else { return false }
             let reason: String
-            if !account.isEnabled {
-                reason = "已停用"
-            } else if !account.hasUsableLogin {
-                reason = account.loginRequired == true ? "需重新登录" : "未登录"
+            if !account.hasUsableLogin {
+                guard account.loginRequired == true else { return false }
+                reason = "需重新登录"
             } else if isEditingCredentials(for: account.id) {
                 reason = "正在更新登录"
             } else {

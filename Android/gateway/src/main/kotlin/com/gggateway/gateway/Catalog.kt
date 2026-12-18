@@ -173,6 +173,8 @@ data class Catalog(val entries: List<CatalogEntry>, val usesDefaults: Boolean) {
         fun fallbackThinkingLevels(model: String): List<String> {
             val lower = model.trim().lowercase()
             return when {
+                lower == "gemini-helium" ->
+                    listOf("MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH")
                 lower == "gemini-4-hydrogen" || lower == "gemini-4-neon" ->
                     listOf("LOW", "MEDIUM", "HIGH", "XHIGH")
                 lower in setOf("gemini-3-flash-preview", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.6-flash") ->
@@ -304,10 +306,10 @@ data class Catalog(val entries: List<CatalogEntry>, val usesDefaults: Boolean) {
 
         private val builtIn = listOf("gemini-3-flash-preview", "gemini-3.1-flash-lite", "gemini-3.1-pro-preview",
             "gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash", "gemini-4-carbon",
-            "gemini-4-hydrogen", "gemini-4-neon").map { name ->
+            "gemini-4-hydrogen", "gemini-4-neon", "gemini-helium").map { name ->
             val limit = when (name) {
                 "gemini-4-carbon" -> 32_768L
-                "gemini-4-hydrogen", "gemini-4-neon" -> 65_536L
+                "gemini-4-hydrogen", "gemini-4-neon", "gemini-helium" -> 65_536L
                 else -> null
             }
             val tier = when (name) {

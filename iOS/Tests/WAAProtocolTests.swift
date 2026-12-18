@@ -41,16 +41,32 @@ final class WAAProtocolTests: XCTestCase {
 
     func testTermsAcceptancePayloadOnlyGeneratedWhenNotAccepted() throws {
         let alreadyAccepted = Data(#"[0,"B",null,null,null,1,4,0,null,4,3,"JP",null,0,1]"#.utf8)
+        XCTAssertNil(WAAProtocol.parsePendingTerms(from: alreadyAccepted))
         XCTAssertNil(WAAProtocol.buildTermsAcceptancePayload(from: alreadyAccepted))
 
         let needsOnboarding = Data(#"[0,"B",null,null,null,false,4,0,null,0,3,"JP",null,0,9]"#.utf8)
-        let body = try XCTUnwrap(WAAProtocol.buildTermsAcceptancePayload(from: needsOnboarding))
+        let pending = try XCTUnwrap(WAAProtocol.parsePendingTerms(from: needsOnboarding))
+        XCTAssertEqual(pending.signingPlaintext, "accept_terms 4 9 0 5")
+        XCTAssertEqual(pending.signingDigest, WAAProtocol.sha256Hex("accept_terms 4 9 0 5"))
+
+        let body = try XCTUnwrap(pending.payloadData(proof: "!terms-proof"))
         let parsed = try JSONValue.parse(body)
         XCTAssertEqual(parsed[0]?.stringValue, "users/me")
         XCTAssertEqual(parsed[2]?.intValue, 4)
         XCTAssertEqual(parsed[5]?.intValue, 1)
         XCTAssertEqual(parsed[6]?.intValue, 9)
         XCTAssertEqual(parsed[8]?.intValue, 5)
+        XCTAssertEqual(parsed[11]?.stringValue, "!terms-proof")
+
+        let defaultDialog = Data(#"[0,"B",null,null,null,0,0,0,null,2]"#.utf8)
+        let dialogPending = try XCTUnwrap(WAAProtocol.parsePendingTerms(from: defaultDialog))
+        XCTAssertEqual(dialogPending.signingPlaintext, "accept_terms 0 0 0 1")
+        let dialogBody = try XCTUnwrap(dialogPending.payloadData(proof: "!dialog-proof"))
+        let dialogParsed = try JSONValue.parse(dialogBody)
+        XCTAssertEqual(dialogParsed[2], .null)
+        XCTAssertEqual(dialogParsed[6], .null)
+        XCTAssertEqual(dialogParsed[8]?.intValue, 1)
+        XCTAssertEqual(dialogParsed[11]?.stringValue, "!dialog-proof")
     }
 
     func testExtractPageMetadataAndScriptDigest() {

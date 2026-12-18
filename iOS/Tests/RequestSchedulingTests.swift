@@ -266,10 +266,20 @@ final class RequestSchedulingTests: XCTestCase {
 
         let pool = WebViewSignerPool(config: .default)
 
-        // 1. Pro + ProTrial + Unknown -> Pro first, Unknown as fallback, ProTrial strictly excluded.
-        pool.setAccountsForTesting([paidPro, proTrial, unknownAcc])
-        if case .ready(let ordered) = pool.selectCandidates(for: neonSpec) {
+        // 1. Pro + ProTrial + Unknown -> Pro first, Unknown as fallback, ProTrial strictly excluded;
+        // disabled and never-logged-in accounts are excluded silently without emitting skip events.
+        var disabledPro = makeAccount(label: "DisabledPro", tier: .pro)
+        disabledPro.isEnabled = false
+        let unsignedAcc = AccountProfile(id: UUID(), label: "Unsigned", session: StoredSession())
+        var reloginAcc = makeAccount(label: "Relogin", tier: .pro)
+        reloginAcc.loginRequired = true
+        pool.setAccountsForTesting([disabledPro, unsignedAcc, reloginAcc, paidPro, proTrial, unknownAcc])
+        var skipped: [(String, String)] = []
+        if case .ready(let ordered) = pool.selectCandidates(for: neonSpec, onSkip: { skipped.append(($0, $1)) }) {
             XCTAssertEqual(ordered.map(\.id), [paidPro.id, unknownAcc.id])
+            XCTAssertFalse(skipped.contains(where: { $0.0 == "DisabledPro" || $0.0 == "Unsigned" }))
+            XCTAssertTrue(skipped.contains(where: { $0.0 == "Relogin" && $0.1 == "需重新登录" }))
+            XCTAssertTrue(skipped.contains(where: { $0.0 == "ProTrial" }))
         } else {
             XCTFail("Expected ready candidates")
         }
