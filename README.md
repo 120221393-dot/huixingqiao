@@ -43,10 +43,10 @@
 
 1. 酒馆 → **Extensions** → **Install Extension**，填 `https://github.com/120221393-dot/huixingqiao-sillytavern`，确认安装并刷新页面（需要本机装有 git）
 2. 手机打开汇星桥 App 并启动服务，在概览页复制本地 API Key
-3. 酒馆 → **API 连接** → **Chat Completion** → **Chat Completion Source** 选「汇星桥」（Custom Providers 分组）
-4. 粘贴 API Key → **Connect** → 在模型下拉框里选模型即可
+3. 酒馆 → **Extensions** 里展开「汇星桥」管理面板：确认网关地址（跨设备填局域网地址）→ 点「检测网关」→ 粘贴 API Key 拉取模型目录 → 选默认模型，可用「测试对话」验证连通
+4. 酒馆 → **API 连接** → **Chat Completion** → **Chat Completion Source** 选「汇星桥」（Custom Providers 分组）→ 粘贴 API Key → **Connect** → 选模型即可；面板里的「一键接入」会自动完成这一步
 
-扩展还提供：网关地址（跨设备填局域网地址）、思考等级后缀、连通性检测。
+扩展 v2.0.0 还提供：模型按渠道（`ai-` / `pg-` / `ver-` / `rb-`）分组浏览、默认模型、思考等级后缀（`-minimal` / `-low` / `-medium` / `-high` / `-xhigh`）、诊断信息导出；旧版酒馆不支持 Custom Providers 时会自动切到兼容模式（把地址写入内置 Custom 连接）。API Key 只在页面内存中使用，不写入设置也不会上传。
 
 ## 仓库结构
 
@@ -92,3 +92,4 @@ cd Android
 - 默认只监听 `127.0.0.1`，可选开启局域网访问或 Cloudflare Tunnel；账号凭据与 Cookie 使用系统安全存储加密保存，日志自动隐去密钥
 - 网络代理默认关闭，由用户自行导入订阅后开启
 - 本项目为独立开源工具，与 Google 无任何关联，仅供个人学习、研究与本地开发测试使用；使用前请确保遵守相关服务条款及所在地区的法律法规
+
