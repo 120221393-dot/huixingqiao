@@ -1,4 +1,21 @@
-/local/
+# Gradle / Android 构建产物
+.gradle/
+.kotlin/
+build/
+Android/build/
+Android/app/build/
+Android/gateway/build/
+Android/.gradle/
+Android/.kotlin/
+Android/local.properties
+.idea/
+*.iml
+
+# 签名与密钥（绝不入库）
+*.jks
+*.keystore
+Android/local.properties
+local/
 .xtool/
 .xtoolsdk/
 .swiftpm/
