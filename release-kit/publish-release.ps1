@@ -82,7 +82,11 @@ $headers = @{
 
 function Invoke-GitHub($method, $uri, $body) {
     $params = @{ Method = $method; Uri = $uri; Headers = $headers }
-    if ($null -ne $body) { $params.Body = ($body | ConvertTo-Json -Depth 10) }
+    if ($null -ne $body) {
+        # Windows PowerShell 5.1 默认按非 UTF-8 发送字符串正文，中文会变成问号；这里显式编码为 UTF-8 字节
+        $params.Body = [System.Text.Encoding]::UTF8.GetBytes(($body | ConvertTo-Json -Depth 10))
+        $params.ContentType = 'application/json; charset=utf-8'
+    }
     try {
         return Invoke-RestMethod @params
     } catch {
@@ -137,16 +141,31 @@ Write-Host "  ✓ Release 已创建"
 
 $uploadUrl = ($release.upload_url -replace '\{.*\}$', '') + "?name=$([uri]::EscapeDataString($assetName))"
 Write-Host "→ 上传 $assetName（$([math]::Round($apkItem.Length / 1MB, 1)) MB）…"
-$bytes = [System.IO.File]::ReadAllBytes($apkItem.FullName)
-$uploadHeaders = @{
-    Authorization        = "Bearer $Token"
-    Accept               = 'application/vnd.github+json'
-    'X-GitHub-Api-Version' = '2022-11-28'
-    'User-Agent'         = "huixingqiao-publish/$Version"
-    'Content-Type'       = 'application/vnd.android.package-archive'
-}
+$curl = Get-Command curl.exe -ErrorAction SilentlyContinue
 try {
-    $asset = Invoke-RestMethod -Method POST -Uri $uploadUrl -Headers $uploadHeaders -Body $bytes
+    if ($curl) {
+        # 用 curl 流式上传大文件，避免 Windows PowerShell 5.1 把整个 APK 读进内存后失败
+        $raw = & $curl.Source -sS -X POST `
+            -H "Authorization: Bearer $Token" `
+            -H 'Accept: application/vnd.github+json' `
+            -H 'Content-Type: application/vnd.android.package-archive' `
+            -H "User-Agent: huixingqiao-publish/$Version" `
+            --data-binary "@$($apkItem.FullName)" `
+            $uploadUrl
+        if ($LASTEXITCODE -ne 0) { Fail "上传失败：curl 退出码 $LASTEXITCODE（Release 已创建但缺 APK，可在网页补传，文件名必须是 $assetName）" }
+        $asset = ($raw -join "`n") | ConvertFrom-Json
+        if (-not $asset -or -not $asset.id) { Fail "上传失败：$($asset.message)（Release 已创建但缺 APK，可在网页补传，文件名必须是 $assetName）" }
+    } else {
+        $bytes = [System.IO.File]::ReadAllBytes($apkItem.FullName)
+        $uploadHeaders = @{
+            Authorization        = "Bearer $Token"
+            Accept               = 'application/vnd.github+json'
+            'X-GitHub-Api-Version' = '2022-11-28'
+            'User-Agent'         = "huixingqiao-publish/$Version"
+            'Content-Type'       = 'application/vnd.android.package-archive'
+        }
+        $asset = Invoke-RestMethod -Method POST -Uri $uploadUrl -Headers $uploadHeaders -Body $bytes
+    }
 } catch {
     $detail = $_.Exception.Message
     if ($_.ErrorDetails -and $_.ErrorDetails.Message) {

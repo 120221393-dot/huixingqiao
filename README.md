@@ -25,10 +25,10 @@ GG Gateway 将手机本机的 Google AI Studio 网页登录态转换为标准的
 
 ## 下载与安装
 
-前往 [GitHub Releases](../../releases)，在对应平台版本的 **Assets** 中下载安装包：
+前往 [GitHub Releases](https://github.com/120221393-dot/huixingqiao/releases) 下载安装包：
 
-- **iOS**（需 iOS 17.0 及以上）：下载未签名 `.ipa`，使用 SideStore、Sideloadly、AltStore 或其他自签工具安装。
-- **Android**（需 Android 10 / API 29 及以上，且系统 WebView 支持基础网页消息能力）：下载已签名 `.apk` 直接安装即可。老旧系统 WebView 行为见下方[兼容说明](#android-webview-兼容说明)。
+- **Android（汇星桥，本仓库维护）**：需 Android 10 / API 29 及以上。在 [最新 Release](https://github.com/120221393-dot/huixingqiao/releases/latest) 下载 `GGGateway-Android-v<版本号>.apk` 直接安装；与旧版同签名（`CN=Vertex Gateway`），可直接覆盖安装。安装后默认更新源即本仓库，App 内「检查更新」会自动发现新版本、下载并拉起安装器。老旧系统 WebView 行为见下方[兼容说明](#android-webview-兼容说明)。
+- **iOS**：源码保留在 `iOS/`（上游工程，需 iOS 17.0 及以上），本仓库不发布 `.ipa`；如需自签可参考下方「本地构建 → iOS」。
 
 ---
 
@@ -163,6 +163,8 @@ Android 端会根据设备当前系统 WebView 能力自动降级，无需手动
 ├── iOS/                 # SwiftUI 原生 iOS 工程（XcodeGen + XCTest）
 ├── Android/             # Kotlin + Jetpack Compose 原生 Android 工程（gateway + app）
 ├── shared/              # 双端共享资源（应用图标、完整网页挂钩脚本、默认站点 Key）
+├── release-kit/         # 一键发版脚本（创建 android-v* Release 并上传 APK）
+├── sillytavern-extension/ # SillyTavern 扩展（把汇星桥注册为具名 Provider）
 ├── .github/workflows/   # 双端自动化测试与按标签发布工作流（ios-v* / android-v*）
 └── LICENSE              # GNU AGPL-3.0 协议
 ```
@@ -207,16 +209,34 @@ cp -R build/DerivedData/Build/Products/Release-iphoneos/GGGateway.app build/Payl
 
 ### Android
 
-环境要求：JDK 17、Android SDK 36、Build Tools 36.0.0。
+环境要求：JDK 17、Android SDK 36（platforms;android-36）、Build Tools 36.0.0。Gradle Wrapper 已随仓库提供，无需另装 Gradle。
+
+1）配置 `Android/local.properties`（该文件被 `.gitignore` 忽略，不进仓库）：
+
+```properties
+sdk.dir=/path/to/Android/sdk
+# 可选：Robin 渠道（rb-）所需的 Google OAuth 客户端凭据，构建时生成为内部常量，不会写入源码
+robin.client.id=你的客户端ID
+robin.client.secret=你的客户端密钥
+```
+
+也可以用同名环境变量 `ROBIN_CLIENT_ID`、`ROBIN_CLIENT_SECRET` 提供。缺少这两项时仍可正常构建，只是 `rb-` 渠道不可用。
+
+2）编译与测试：
 
 ```sh
 cd Android
 ./gradlew :gateway:test :app:assembleDebug
 ```
 
-- `Debug` 产物位于 `Android/app/build/outputs/apk/debug/app-debug.apk`，包名为 `com.gggateway.app.dev`，显示名为 `GG Gateway Dev`，可与正式版 `com.gggateway.app`（`GG Gateway`）同机共存、数据完全隔离。
-- 构建正式签名包时，配置 `ANDROID_KEYSTORE_PATH`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD` 四个环境变量后执行 `./gradlew :app:assembleRelease`。
+- `Debug` 产物位于 `Android/app/build/outputs/apk/debug/app-debug.apk`，包名为 `com.gggateway.app.dev`，显示名为「汇星桥 Dev」，可与正式版 `com.gggateway.app`（「汇星桥」）同机共存、数据完全隔离。
+- 构建正式签名包：配置 `ANDROID_KEYSTORE_PATH`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD` 四个环境变量后执行 `./gradlew :app:assembleRelease`，产物位于 `Android/app/build/outputs/apk/release/app-release.apk`。签名证书需自行生成并妥善保管（丢失后无法覆盖安装升级）。
 - 网络代理内核 `libbox` 默认只打包 `arm64-v8a`；需要在 x86_64 模拟器上验证时使用 `./gradlew :app:assembleRelease -PproxyAbis=arm64-v8a,x86_64`（安装包会增大约 30 MB）。
+
+### 发版与客户端接入
+
+- **一键发版**：`release-kit/publish-release.ps1`（Windows）/ `publish-release.sh`（macOS、Linux）会创建 `android-v<版本号>` 正式 Release 并上传 `GGGateway-Android-v<版本号>.apk`，最后按 App 的识别规则自检。用法见 [release-kit/README.md](release-kit/README.md)。
+- **SillyTavern 扩展**：将 `sillytavern-extension/huixingqiao/` 整个文件夹放到酒馆的 `public/scripts/extensions/third-party/huixingqiao/`，刷新后即可在 Chat Completion Source 里选择「汇星桥」。详见 [sillytavern-extension/huixingqiao/README.md](sillytavern-extension/huixingqiao/README.md)。
 
 ---
 
