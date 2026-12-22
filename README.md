@@ -39,14 +39,23 @@
 
 ## 酒馆（SillyTavern）接入
 
-扩展已独立成仓库：**[120221393-dot/huixingqiao-sillytavern](https://github.com/120221393-dot/huixingqiao-sillytavern)**
+扩展已独立成仓库：**[120221393-dot/huixingqiao-sillytavern](https://github.com/120221393-dot/huixingqiao-sillytavern)**（当前 v3.0.0）
+
+**v3 起插件自带「内置网关」：不用启动 App、不需要后台服务，只要酒馆页面开着，网关就在运行。**
 
 1. 酒馆 → **Extensions** → **Install Extension**，填 `https://github.com/120221393-dot/huixingqiao-sillytavern`，确认安装并刷新页面（需要本机装有 git）
-2. 手机打开汇星桥 App 并启动服务，在概览页复制本地 API Key
-3. 酒馆 → **Extensions** 里展开「汇星桥」管理面板：确认网关地址（跨设备填局域网地址）→ 点「检测网关」→ 粘贴 API Key 拉取模型目录 → 选默认模型，可用「测试对话」验证连通
-4. 酒馆 → **API 连接** → **Chat Completion** → **Chat Completion Source** 选「汇星桥」（Custom Providers 分组）→ 粘贴 API Key → **Connect** → 选模型即可；面板里的「一键接入」会自动完成这一步
+2. 点聊天输入框左下角的**魔法棒菜单** → 找到「**汇星桥**」→ 打开全屏工作台（顶栏 Extensions 里的「汇星桥」抽屉也能打开）
+3. 工作台 → **密钥** → 点「内置浏览器领取 Key」到 Google AI Studio 免费创建 Key（或从剪贴板读取 / 手动粘贴）→ 点「添加 Key」
+4. 工作台 → **概览** → 点「接入酒馆」：自动选中「汇星桥」并写入内置网关地址（哨兵地址，无需填写 API Key）→ 在模型下拉框选任意 `ai-` 模型即可聊天
 
-扩展 v2.0.0 还提供：模型按渠道（`ai-` / `pg-` / `ver-` / `rb-`）分组浏览、默认模型、思考等级后缀（`-minimal` / `-low` / `-medium` / `-high` / `-xhigh`）、诊断信息导出；旧版酒馆不支持 Custom Providers 时会自动切到兼容模式（把地址写入内置 Custom 连接）。API Key 只在页面内存中使用，不写入设置也不会上传。
+工作台六个标签页对应 App 的主要操作：**概览**（状态 / 模式 / 启停 / 测试 / 接入 / 今日统计 / 最近调用）、**密钥**（多 Key 池，每个模型独立 RPM/TPM/RPD 限额与冷却，支持启用 / 测试 / 重命名 / 删除 / 批量验证）、**模型**（`ai-` 目录与限额，一键设默认）、**记录**（最多 200 条，含耗时 / tokens / 尝试过的 Key / 请求响应预览，可筛选清空）、**网络**（内置上游中转地址与测试；外部网关地址与探测）、**设置**（接入状态、思考等级、**悬浮窗开关 / 大小 220–460px / 透明度 30%–100% / 收起悬浮球 / 重置位置**、诊断信息）。
+
+- **悬浮窗**：页面右下角的状态悬浮窗（状态 / 今日请求 / 成功率 / 可用 Key / 当前模型），可拖动、可收起为悬浮球；开关、大小、透明度都在工作台「设置」里调，保存在本机酒馆设置中。
+- **内置网关能力**：直接调用 Gemini API 免费层（`ai-` 渠道，`AIza` 开头的 Key），多 Key 轮询、429 指数冷却并降额、401/403 Key 冷却 5 分钟、5xx/网络错误切换下一个 Key、连续 8 次成功恢复、流式 SSE 透传、思考等级后缀转 `reasoning_effort`。
+- **浏览器做不到的部分**（不是扩展缺陷）：无法创建 VPN / 代理订阅（Hysteria2、sing-box、Cloudflare 隧道等）；无法运行依赖 WebView 签名与 Google 登录态的 `pg-` / `ver-` / `rb-` 渠道；无法像 WebView 那样自动读取 Google 页面内容与 Cookie 来提取 Key（改为打开 AI Studio 窗口 + 读剪贴板 + 手动粘贴）。需要这些时在工作台「概览」切到「**外部网关（APK）**」模式，按提示填入 App 本地 API Key 即可继续使用全部渠道。
+- **兼容旧版酒馆**：没有 Custom Providers API 时自动进入兼容模式（写入内置 Custom 连接），功能一致。
+- **隐私**：Key 只保存在本机酒馆的扩展设置里，不上传；调用记录只在本地浏览器 localStorage（最多 200 条）；诊断信息只含 Key 掩码。
+- 升级提示：从 v2.x / v1.x 更新后 `Ctrl + F5` 强刷页面；原网关地址、默认模型与思考等级会保留，v3 默认使用内置网关模式。
 
 ## 仓库结构
 
