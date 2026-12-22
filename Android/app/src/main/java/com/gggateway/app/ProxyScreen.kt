@@ -1,0 +1,484 @@
+package com.gggateway.app
+
+import android.app.Activity
+import android.content.Intent
+import android.net.VpnService
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+@Composable
+internal fun ProxyScreen() {
+    val context = LocalContext.current
+    val toast = LocalToast.current
+    val scope = rememberCoroutineScope()
+    val settings by ProxyStore.state.collectAsStateWithLifecycle()
+    val running by ProxyVpnState.running.collectAsStateWithLifecycle()
+    val connecting by ProxyVpnState.connecting.collectAsStateWithLifecycle()
+    val serviceError by ProxyVpnState.error.collectAsStateWithLifecycle()
+    val activeNode by ProxyVpnState.nodeName.collectAsStateWithLifecycle()
+    val latency by ProxyLatency.results.collectAsStateWithLifecycle()
+    val testing by ProxyLatency.testing.collectAsStateWithLifecycle()
+    val tunnelMillis by ProxyLatency.tunnelMillis.collectAsStateWithLifecycle()
+    val tunnelTesting by ProxyLatency.tunnelTesting.collectAsStateWithLifecycle()
+    val colors = MaterialTheme.colorScheme
+
+    var url by rememberSaveable { mutableStateOf(settings.subscriptionUrl) }
+    var importing by remember { mutableStateOf(false) }
+    var message by remember { mutableStateOf<String?>(null) }
+    var messageError by remember { mutableStateOf(false) }
+
+    fun startService() {
+        runCatching { ContextCompat.startForegroundService(context, ProxyVpnService.start(context)) }
+            .onFailure { toast("无法启动网络代理：${it.message ?: it.javaClass.simpleName}") }
+    }
+
+    val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            startService()
+        } else {
+            toast("未授予 VPN 权限，无法建立代理连接")
+        }
+    }
+
+    fun connect() {
+        val prepare: Intent? = VpnService.prepare(context)
+        if (prepare != null) permissionLauncher.launch(prepare) else startService()
+    }
+
+    fun disconnect() {
+        runCatching { context.startService(ProxyVpnService.stop(context)) }
+            .onFailure { toast("断开失败：${it.message ?: it.javaClass.simpleName}") }
+    }
+
+    fun restartIfRunning() {
+        if (running || connecting) startService()
+    }
+
+    fun measureAll() {
+        scope.launch { ProxyLatency.measureAll(settings.nodes) }
+    }
+
+    // 连上后测一次隧道延迟，断开后清空。
+    LaunchedEffect(running) {
+        if (running) ProxyLatency.measureTunnel() else ProxyLatency.clearTunnel()
+    }
+
+    // 首次进入且还没有延迟数据时自动测速一次（全部节点同时进行）。
+    LaunchedEffect(settings.nodes) {
+        if (settings.nodes.isNotEmpty() && ProxyLatency.results.value.isEmpty() && ProxyLatency.testing.value.isEmpty()) {
+            ProxyLatency.measureAll(settings.nodes)
+        }
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        item {
+            GatewayCard {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Surface(shape = CircleShape, color = colors.secondary.copy(alpha = 0.14f), modifier = Modifier.size(36.dp)) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(BridgeIcons.Globe, contentDescription = null, modifier = Modifier.size(19.dp), tint = colors.secondary)
+                        }
+                    }
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("网络代理", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            when {
+                                connecting -> "正在连接…"
+                                running -> "已连接 · ${settings.targetLabel.ifBlank { activeNode }}"
+                                settings.effectiveMode == ProxyMode.RULE -> "未连接 · 规则模式按订阅分流"
+                                else -> "未连接 · 全局模式走所选节点"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (running) colors.primary else colors.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (connecting) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                    }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (running) {
+                        FilledTonalButton(
+                            onClick = { disconnect() },
+                            modifier = Modifier.weight(1f),
+                            shape = MaterialTheme.shapes.medium,
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = colors.errorContainer,
+                                contentColor = colors.error,
+                            ),
+                        ) { Text("断开连接") }
+                    } else {
+                        Button(
+                            onClick = { connect() },
+                            enabled = !connecting && settings.nodes.isNotEmpty(),
+                            modifier = Modifier.weight(1f),
+                            shape = MaterialTheme.shapes.medium,
+                        ) { Text(if (connecting) "连接中…" else "连接 VPN") }
+                    }
+                }
+                if (running) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text("隧道延迟", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (tunnelTesting) {
+                                CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 2.dp)
+                            }
+                            Text(
+                                when {
+                                    tunnelMillis != null -> "${tunnelMillis} ms"
+                                    tunnelTesting -> "测量中…"
+                                    else -> "不可用"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium,
+                                color = latencyColor(tunnelMillis, colors),
+                            )
+                            TextButton(
+                                onClick = { scope.launch { ProxyLatency.measureTunnel() } },
+                                enabled = !tunnelTesting,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            ) { Text("重测", style = MaterialTheme.typography.labelSmall) }
+                        }
+                    }
+                }
+                if (settings.nodes.isEmpty() && !running) {
+                    Text(
+                        "请先在下方导入 Clash 订阅，选择节点后再连接。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant,
+                    )
+                }
+                serviceError?.let { error ->
+                    Text("连接失败：$error", style = MaterialTheme.typography.bodySmall, color = colors.error)
+                }
+                Text(
+                    "开启后设备流量由本机 sing-box 转发；规则模式下直连/拦截/代理完全按订阅策略组与规则分流，全局模式则全部经所选节点。本机回环 127.0.0.1 与局域网/私有地址始终直连。Android 同时只允许一个 VPN，开启后会替换其他 VPN 连接。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.onSurfaceVariant,
+                )
+            }
+        }
+
+        item {
+            GatewayCard {
+                Text("订阅", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                OutlinedTextField(
+                    value = url,
+                    onValueChange = { url = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Clash 订阅链接") },
+                    placeholder = { Text("https://example.com/subscribe?token=…") },
+                    singleLine = true,
+                    enabled = !importing,
+                )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = {
+                            val target = url.trim()
+                            if (target.isEmpty()) return@Button
+                            importing = true
+                            message = null
+                            messageError = false
+                            scope.launch {
+                                try {
+                                    val content = ProxySubscription.fetch(target)
+                                    val sub = withContext(Dispatchers.Default) { ProxyConfig.parseSubscription(content) }
+                                    ProxyStore.saveSubscription(target, sub)
+                                    ProxyLatency.prune(sub.nodes.map { it.tag }.toSet())
+                                    message = buildString {
+                                        append("已导入 ${sub.nodes.size} 个节点")
+                                        if (sub.infoNodesSkipped > 0) append("（跳过 ${sub.infoNodesSkipped} 条流量/官网等信息节点）")
+                                        if (sub.rules.isNotEmpty()) {
+                                            append(" · ${sub.groups.size} 个策略组 · ${sub.rules.size} 条规则，已启用规则分流")
+                                            if (sub.unsupportedRules > 0) append("（${sub.unsupportedRules} 条暂不支持的规则已忽略）")
+                                        } else {
+                                            append(" · 订阅不含分流规则，将使用全局模式")
+                                        }
+                                    }
+                                    messageError = false
+                                    restartIfRunning()
+                                    ProxyLatency.measureAll(sub.nodes)
+                                } catch (error: Exception) {
+                                    message = error.message ?: error.javaClass.simpleName
+                                    messageError = true
+                                } finally {
+                                    importing = false
+                                }
+                            }
+                        },
+                        enabled = !importing && url.isNotBlank(),
+                        shape = MaterialTheme.shapes.medium,
+                    ) {
+                        if (importing) {
+                            CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp, color = colors.onPrimary)
+                            Text("导入中…", Modifier.padding(start = 6.dp))
+                        } else {
+                            Text(if (settings.nodes.isEmpty()) "导入订阅" else "更新订阅")
+                        }
+                    }
+                    Text(
+                        "支持 Clash YAML：ss / vmess / vless / trojan / hysteria2 等协议；会解析订阅里的策略组、分流规则与 DNS（默认规则模式）。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                message?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = if (messageError) colors.error else colors.primary)
+                }
+                if (settings.nodes.isNotEmpty()) {
+                    val updated = remember(settings.updatedAt) {
+                        if (settings.updatedAt <= 0L) "" else SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(settings.updatedAt))
+                    }
+                    Text(
+                        "共 ${settings.nodes.size} 个节点" + if (updated.isNotBlank()) " · 更新于 $updated" else "",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+
+        if (settings.nodes.isNotEmpty()) {
+            item {
+                GatewayCard(spacing = 8.dp) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text("代理模式", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            ModeOption("规则分流", selected = settings.effectiveMode == ProxyMode.RULE, enabled = settings.hasRules) {
+                                if (settings.mode != ProxyMode.RULE) {
+                                    ProxyStore.setMode(ProxyMode.RULE)
+                                    restartIfRunning()
+                                }
+                            }
+                            ModeOption("全局代理", selected = settings.effectiveMode == ProxyMode.GLOBAL, enabled = true) {
+                                if (settings.mode != ProxyMode.GLOBAL) {
+                                    ProxyStore.setMode(ProxyMode.GLOBAL)
+                                    restartIfRunning()
+                                }
+                            }
+                        }
+                    }
+                    val summary = remember(settings.rules, settings.groups, settings.hasRules) {
+                        if (!settings.hasRules) {
+                            "这个订阅里没有可用的分流规则，将按全局代理工作。"
+                        } else {
+                            val direct = settings.rules.count {
+                                it.kind != "MATCH" && it.target.equals("DIRECT", ignoreCase = true)
+                            }
+                            val reject = settings.rules.count {
+                                it.kind != "MATCH" && (it.target.equals("REJECT", ignoreCase = true) || it.target.equals("REJECT-DROP", ignoreCase = true))
+                            }
+                            "已解析 ${settings.groups.size} 个策略组、${settings.rules.size} 条规则（直连 $direct 条 · 拦截 $reject 条）。规则模式跟随订阅策略组（默认 url-test「自动选择」最快节点）；全局模式忽略规则，全部流量走所选节点。"
+                        }
+                    }
+                    Text(summary, style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
+                }
+            }
+            item {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    SectionTitle("节点（${settings.nodes.size}）")
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        if (settings.effectiveMode == ProxyMode.RULE) {
+                            TextButton(
+                                onClick = {
+                                    if (!settings.autoSelect) {
+                                        ProxyStore.selectAuto()
+                                        restartIfRunning()
+                                    }
+                                },
+                                enabled = !settings.autoSelect,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            ) { Text(if (settings.autoSelect) "自动选择 ✓" else "自动选择", style = MaterialTheme.typography.labelMedium) }
+                        }
+                        if (testing.isNotEmpty()) {
+                            CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 2.dp)
+                        }
+                        TextButton(
+                            onClick = { measureAll() },
+                            enabled = testing.isEmpty(),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        ) { Text(if (testing.isNotEmpty()) "测速中…" else "测速", style = MaterialTheme.typography.labelMedium) }
+                    }
+                }
+            }
+            items(settings.nodes, key = { it.tag }) { node ->
+                val selected = node.tag == settings.highlightedTag
+                Surface(
+                    onClick = {
+                        if (!settings.autoSelect && settings.selectedTag == node.tag) return@Surface
+                        ProxyStore.select(node.tag)
+                        restartIfRunning()
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = MaterialTheme.shapes.medium,
+                    color = if (selected) colors.primaryContainer.copy(alpha = 0.55f) else colors.surface,
+                    border = BorderStroke(1.dp, if (selected) colors.primary.copy(alpha = 0.5f) else colors.outlineVariant),
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(9.dp),
+                    ) {
+                        Icon(
+                            if (selected) Icons.Outlined.CheckCircle else BridgeIcons.Globe,
+                            contentDescription = null,
+                            modifier = Modifier.size(17.dp),
+                            tint = if (selected) colors.primary else colors.outline,
+                        )
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                node.label,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                "${node.type} · ${node.detail}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        LatencyBadge(
+                            millis = latency[node.tag],
+                            testing = node.tag in testing,
+                            onClick = { scope.launch { ProxyLatency.measureOne(node) } },
+                        )
+                    }
+                }
+            }
+            item {
+                Text(
+                    "延迟为到节点端口的 TCP 握手耗时（域名解析不计入），点「测速」时全部节点同时开始，点右侧数值可单独重测；hysteria2 为 UDP 协议，其 TCP 握手仅供参考。连接后的「隧道延迟」是经代理访问探测地址的完整耗时。规则模式下点选节点会把它设为主策略组的出口（取代自动选择），点「自动选择」可恢复由 url-test 自动择优；全局模式下点选节点即全局出口。订阅与节点只保存在本机，切换节点或模式时若代理已连接会自动重连。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.outline,
+                    modifier = Modifier.padding(horizontal = 2.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ModeOption(label: String, selected: Boolean, enabled: Boolean, onClick: () -> Unit) {
+    val padding = PaddingValues(horizontal = 14.dp, vertical = 4.dp)
+    if (selected) {
+        Button(
+            onClick = onClick,
+            enabled = enabled,
+            shape = MaterialTheme.shapes.medium,
+            contentPadding = padding,
+        ) { Text(label, style = MaterialTheme.typography.labelMedium) }
+    } else {
+        FilledTonalButton(
+            onClick = onClick,
+            enabled = enabled,
+            shape = MaterialTheme.shapes.medium,
+            contentPadding = padding,
+        ) { Text(label, style = MaterialTheme.typography.labelMedium) }
+    }
+}
+
+@Composable
+private fun LatencyBadge(millis: Int?, testing: Boolean, onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Box(
+        modifier = Modifier
+            .clickable(onClick = onClick)
+            .padding(horizontal = 6.dp, vertical = 4.dp),
+        contentAlignment = Alignment.CenterEnd,
+    ) {
+        when {
+            testing -> CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+            millis == null -> Text("测速", style = MaterialTheme.typography.labelSmall, color = colors.outline)
+            millis < 0 -> Text("超时", style = MaterialTheme.typography.labelSmall, color = colors.error)
+            else -> Text(
+                "$millis ms",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Medium,
+                color = latencyColor(millis, colors),
+            )
+        }
+    }
+}
+
+private fun latencyColor(millis: Int?, colors: androidx.compose.material3.ColorScheme): Color = when {
+    millis == null || millis < 0 -> colors.error
+    millis <= 150 -> colors.primary
+    millis <= 300 -> colors.tertiary
+    else -> colors.error
+}

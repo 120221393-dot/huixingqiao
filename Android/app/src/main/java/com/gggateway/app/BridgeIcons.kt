@@ -372,6 +372,38 @@ internal object BridgeIcons {
         lineTo(12f, 8.2f)
     }
 
+    val Vertex = outline("Vertex") {
+        moveTo(12f, 2.5f)
+        lineTo(20.5f, 7f)
+        lineTo(20.5f, 17f)
+        lineTo(12f, 21.5f)
+        lineTo(3.5f, 17f)
+        lineTo(3.5f, 7f)
+        close()
+        moveTo(12f, 12f)
+        lineTo(17f, 9f)
+        moveTo(12f, 12f)
+        lineTo(7f, 9f)
+        moveTo(12f, 12f)
+        lineTo(12f, 17.5f)
+    }
+
+    val Key = outline("Key") {
+        moveTo(15.5f, 4f)
+        arcTo(3.5f, 3.5f, 0f, false, true, 15.5f, 11f)
+        arcTo(3.5f, 3.5f, 0f, false, true, 15.5f, 4f)
+        moveTo(12f, 11f)
+        lineTo(9f, 14f)
+        lineTo(6.5f, 14f)
+        lineTo(5f, 15.5f)
+        lineTo(5f, 17.5f)
+        moveTo(7f, 17.5f)
+        lineTo(9f, 19.5f)
+        lineTo(11f, 17.5f)
+        moveTo(9f, 14f)
+        lineTo(9f, 19.5f)
+    }
+
     val GitHub = ImageVector.Builder(
         name = "GitHub",
         defaultWidth = 24.dp,

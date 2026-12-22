@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name" translatable="false">GG Gateway</string>
-    <string name="gateway_service_description">GG Gateway 本地服务状态</string>
-    <string name="gateway_initialized">GG Gateway 本地服务已初始化</string>
+    <string name="app_name" translatable="false">汇星桥</string>
+    <string name="gateway_service_description">汇星桥 本地服务状态</string>
+    <string name="gateway_initialized">汇星桥 本地服务已初始化</string>
 </resources>

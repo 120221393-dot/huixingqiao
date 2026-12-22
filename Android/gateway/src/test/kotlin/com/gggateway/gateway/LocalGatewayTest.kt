@@ -15,6 +15,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.JsonArray
 import java.net.BindException
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -436,6 +437,139 @@ class LocalGatewayTest {
         }
     }
 
+    @Test fun nonCuratedPlayModelContinuesOutputAcrossRounds() = runBlocking {
+        fixture(listOf(Account(label = "fixture", signedIn = true)), continueGeneration = true) { service ->
+            val content = """{"model":"pg-gemini-3.8-flash","max_tokens":70000,"messages":[{"role":"user","content":"hi"}],"stream":true}"""
+            val response = service.request("/v1/chat/completions", content)
+            assertEquals(200, response.statusCode())
+            assertContains(response.body(), "first round")
+            assertContains(response.body(), "second round")
+            assertEquals(1, Regex("\"finish_reason\":\"stop\"").findAll(response.body()).count())
+            assertEquals(2, service.upstreamRequests.get())
+            withTimeout(5_000) { service.invocations.revision.first { it > 0L } }
+            val record = service.invocations.query(0).first { it.status == InvocationStatus.SUCCESS }
+            assertEquals(1, record.continued)
+        }
+    }
+
+    @Test fun playModelFallsBackToPlainRequestWhenUpstreamRejectsContinuation() = runBlocking {
+        val seen = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val attempts = AtomicInteger(0)
+        fixture(
+            listOf(Account(label = "fixture", signedIn = true)),
+            onGenerationRequest = { seen += it },
+            generationReply = {
+                if (attempts.incrementAndGet() == 1) {
+                    400 to """{"error":{"message":"Invalid value at 'generation_config.continue_output' (TYPE_BOOL): unknown continueOutput"}}"""
+                } else {
+                    200 to batch(frame("plain ok", 1, Usage(13, 4, 2, 1, 0, 18)))
+                }
+            },
+        ) { service ->
+            val content = """{"model":"pg-gemini-3.8-flash","messages":[{"role":"user","content":"hi"}]}"""
+            val first = service.request("/v1/chat/completions", content)
+            assertEquals(200, first.statusCode())
+            assertContains(first.body(), "plain ok")
+            assertEquals(2, seen.size)
+            assertNotNull(parseJson(seen[0]).at(3)?.at(45)?.present, "first attempt must carry the continuation flag")
+            assertNull(parseJson(seen[1]).at(3)?.at(45)?.present, "fallback attempt must be a plain request")
+            // The rejection is remembered per model: the next call goes out plain on the first try.
+            assertEquals(200, service.request("/v1/chat/completions", content).statusCode())
+            assertEquals(3, seen.size)
+            assertNull(parseJson(seen[2]).at(3)?.at(45)?.present)
+        }
+    }
+
+    @Test fun firstRound400WithUnrelatedTextFallsBackToPlainRequestOnce() = runBlocking {
+        val seen = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val attempts = AtomicInteger(0)
+        fixture(
+            listOf(Account(label = "fixture", signedIn = true)),
+            onGenerationRequest = { seen += it },
+            generationReply = {
+                if (attempts.incrementAndGet() == 1) {
+                    400 to """{"error":{"message":"Request contains unknown or unsupported candidate field."}}"""
+                } else {
+                    200 to batch(frame("plain ok", 1, Usage(13, 4, 2, 1, 0, 18)))
+                }
+            },
+        ) { service ->
+            val content = """{"model":"pg-gemini-3.1-flash-lite","messages":[{"role":"user","content":"hi"}]}"""
+            val first = service.request("/v1/chat/completions", content)
+            assertEquals(200, first.statusCode(), first.body())
+            assertContains(first.body(), "plain ok")
+            assertEquals(2, seen.size)
+            assertNotNull(parseJson(seen[0]).at(3)?.at(45)?.present, "first attempt must carry the continuation flag")
+            assertNull(parseJson(seen[1]).at(3)?.at(45)?.present, "fallback attempt must be a plain request")
+            assertEquals(200, service.request("/v1/chat/completions", content).statusCode())
+            assertEquals(3, seen.size)
+            assertNull(parseJson(seen[2]).at(3)?.at(45)?.present)
+        }
+    }
+
+    @Test fun plainRetryStill400SurfacesErrorWithoutLooping() = runBlocking {
+        val attempts = AtomicInteger(0)
+        fixture(
+            listOf(Account(label = "fixture", signedIn = true)),
+            generationReply = {
+                attempts.incrementAndGet()
+                400 to """{"error":{"message":"Invalid schema in tools."}}"""
+            },
+        ) { service ->
+            val content = """{"model":"pg-gemini-3.1-flash-lite","messages":[{"role":"user","content":"hi"}]}"""
+            val reply = service.request("/v1/chat/completions", content)
+            assertEquals(400, reply.statusCode())
+            assertContains(reply.body(), "Invalid schema in tools.")
+            assertEquals(2, attempts.get(), "one plain retry, then surface the real 400")
+        }
+    }
+
+    @Test fun localStreamCommitsHeadersAndKeepsAliveBeforeSlowFirstToken() = runBlocking {
+        fixture(
+            listOf(Account(label = "fixture", signedIn = true)),
+            localPreHeaderKeepaliveMs = 120L,
+            preTokenKeepaliveMs = 80L,
+            onGenerationExchange = { exchange ->
+                Thread.sleep(650)
+                val bytes = batch(frame("slow-first-token", 1, Usage(13, 4, 2, 1, 0, 18))).toByteArray()
+                runCatching {
+                    exchange.sendResponseHeaders(200, bytes.size.toLong())
+                    exchange.responseBody.use { it.write(bytes) }
+                }
+                true
+            },
+        ) { service ->
+            val request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:${service.port}/v1/chat/completions"))
+                .header("Authorization", "Bearer ${service.key}")
+                .header("Content-Type", "application/json")
+                .timeout(Duration.ofSeconds(15))
+                .POST(HttpRequest.BodyPublishers.ofString(
+                    """{"model":"pg-gemini-4-neon","messages":[{"role":"user","content":"hi"}],"stream":true}"""))
+                .build()
+            val started = System.nanoTime()
+            val response = service.client.send(request, HttpResponse.BodyHandlers.ofInputStream())
+            val headerMs = (System.nanoTime() - started) / 1_000_000
+            assertEquals(200, response.statusCode())
+            assertTrue(headerMs < 500, "Expected early 200 headers + keepalive, but headers took ${headerMs}ms")
+            val body = StringBuilder()
+            var keepalivesBeforeContent = 0
+            response.body().use { input ->
+                input.bufferedReader().use { reader ->
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        body.append(line).append('\n')
+                        if (line == ": keepalive" && "slow-first-token" !in body.toString()) keepalivesBeforeContent++
+                    }
+                }
+            }
+            val text = body.toString()
+            assertTrue(keepalivesBeforeContent >= 2,
+                "Expected >=2 keepalive comments before the slow first token, got $keepalivesBeforeContent:\n$text")
+            assertContains(text, "slow-first-token")
+            assertContains(text, "data: [DONE]")
+        }
+    }
+
     @Test fun stoppingServiceFinishesStreamingProducerBeforePublishing503() = runBlocking {
         val signing = CompletableDeferred<Unit>()
         val producerStopped = CompletableDeferred<Unit>()
@@ -471,6 +605,55 @@ class LocalGatewayTest {
             assertTrue(capture.clientRawResponse.endsWith(TRUNCATION))
             assertTrue(capture.clientRawResponse.toByteArray().size <= CAPTURE_FIELD_LIMIT)
             assertTrue(capture.clientChunks.all { it.toByteArray().size <= CAPTURE_CHUNK_LIMIT })
+        }
+    }
+
+    @Test fun selfCheckThinkingStaysOutOfClientTextAndOutputTokensIncludeIt() = runBlocking {
+        val thought = "先想一想秋日山林的层次。".repeat(200)
+        val visible = "秋天的山林，层林尽染，松涛如潮。".repeat(300)
+        fun part(text: String, isThought: Boolean = false) =
+            if (isThought) wire(1 to value(text), 12 to value(1)) else wire(1 to value(text))
+        fun partFrame(parts: List<JsonArray>, finish: Int?, usage: Usage? = null): JsonArray =
+            wire(0 to wireList(wire(0 to wireList(JsonArray(parts), value("model")), 1 to value(finish))),
+                2 to usage?.let { wire(0 to value(it.input), 1 to value(it.output), 2 to value(it.total), 3 to value(it.cached), 7 to value(it.tools), 9 to value(it.thoughts)) },
+                4 to wire(1 to value(1)), 7 to value("fixture-response"))
+        fixture(listOf(Account(label = "fixture", signedIn = true)), generationReply = {
+            200 to batch(
+                partFrame(listOf(part(thought, true)), null),
+                partFrame(listOf(part(visible.substring(0, 2000))), null),
+                partFrame(listOf(part(visible.substring(2000))), 2, Usage(10, 1200, 0, 600, 0, 1810)),
+            )
+        }) { service ->
+            val reply = service.request("/v1/chat/completions",
+                """{"model":"pg-gemini-4-neon","messages":[{"role":"user","content":"hi"}],"stream":true}""")
+            assertEquals(200, reply.statusCode(), reply.body())
+            val content = StringBuilder()
+            val reasoning = StringBuilder()
+            var finish: String? = null
+            for (line in reply.body().lineSequence()) {
+                if (!line.startsWith("data: ")) continue
+                val data = line.removePrefix("data: ").trim()
+                if (data == "[DONE]") break
+                val obj = parseJson(data)
+                for (choice in obj["choices"].items) {
+                    choice["delta"]["content"].text?.let(content::append)
+                    choice["delta"]["reasoning_content"].text?.let(reasoning::append)
+                    choice["finish_reason"].text?.let { finish = it }
+                }
+            }
+            assertEquals(visible, content.toString(), "客户端实收正文必须与上游逐字一致")
+            assertEquals(thought, reasoning.toString(), "思考内容只走 reasoning_content")
+            assertEquals("length", finish)
+            val record = withTimeout(5_000) {
+                service.invocations.visible.first { it.isNotEmpty() && it.values.none { row -> row.status == InvocationStatus.ACTIVE } }
+            }.values.single()
+            assertEquals(visible.length.toLong(), record.answerChars)
+            assertEquals(thought.length.toLong(), record.thoughtChars)
+            assertEquals(1200L, record.outputTokens)
+            assertEquals(600L, record.thinkingTokens)
+            assertEquals(1800L, record.outputTotal, "记录里的“输出 Token”= 正文 1200 + 思考 600")
+            assertEquals("MAX_TOKENS", record.finishReason)
+            assertEquals("length", record.clientFinishReason)
         }
     }
 
@@ -1128,6 +1311,43 @@ class LocalGatewayTest {
         }
     }
 
+    @Test fun savedCatalogSkipsStartupRefreshWaitAndServesImmediately() = runBlocking {
+        val account = Account(
+            label = "cached-catalog",
+            signedIn = true,
+            models = listOf(CatalogModel(name = "gemini-4-neon", displayName = "Neon", outputLimit = 65_536L, continuationLimit = 1_048_576L)),
+        )
+        var startMs = -1L
+        fixture(
+            listOf(account),
+            benefitTierDelayMs = 2_000L,
+            onGatewayStarted = { startMs = it },
+        ) { service ->
+            // Cached models are ready on disk: startup must not block on the slow network refresh.
+            assertTrue(startMs < 1_200L, "gateway startup waited on refresh (${startMs}ms)")
+            val models = service.request("/v1/models")
+            assertEquals(200, models.statusCode())
+            assertContains(models.body(), "pg-gemini-4-neon")
+        }
+    }
+
+    @Test fun slowTierProbeDoesNotDelayGenerationRequest() = runBlocking {
+        val account = Account(label = "slow-tier-probe", signedIn = true)
+        fixture(
+            listOf(account),
+            benefitTierReply = { 200 to "[9]" },
+            benefitTierDelayMs = 1_500L,
+            tierProbeTimeoutMs = 250L,
+        ) { service ->
+            val started = System.nanoTime()
+            val response = service.request("/v1/chat/completions",
+                """{"model":"pg-gemini-4-neon","messages":[{"role":"user","content":"hi"}],"stream":false}""")
+            val elapsedMs = (System.nanoTime() - started) / 1_000_000L
+            assertEquals(200, response.statusCode())
+            assertTrue(elapsedMs < 1_000L, "tier probe delayed the request (${elapsedMs}ms)")
+        }
+    }
+
     private class Fixture(val key: String, val upstreamRequests: AtomicInteger, val invocations: InvocationStore,
         val captures: RawTrafficStore, val gateway: LocalGateway, val state: GatewayState) {
         val port: Int get() = gateway.boundPort ?: state.snapshot.config.port
@@ -1193,8 +1413,14 @@ class LocalGatewayTest {
         benefitTierSetCookie: () -> String? = { null },
         onAfterFirstGenerationAttempt: (((String, String) -> Unit) -> Unit)? = null,
         onGenerationExchange: ((com.sun.net.httpserver.HttpExchange) -> Boolean)? = null,
+        onGenerationRequest: ((String) -> Unit)? = null,
         generationReply: ((String) -> Pair<Int, String>)? = null, onGenerationTierHeader: (String?) -> Unit = {},
         upstreamSocketFactory: SocketFactory? = null,
+        localPreHeaderKeepaliveMs: Long = 1_500L,
+        preTokenKeepaliveMs: Long = 2_000L,
+        tierProbeTimeoutMs: Long = 1_500L,
+        benefitTierDelayMs: Long = 0L,
+        onGatewayStarted: (Long) -> Unit = {},
         test: suspend (Fixture) -> Unit) {
         val root = Files.createTempDirectory("android-gateway-test").toFile()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -1214,12 +1440,14 @@ class LocalGatewayTest {
             }
             val (code, response) = when (exchange.requestURI.path) {
                 "/GetAiStudioBenefitTier" -> {
+                    if (benefitTierDelayMs > 0L) Thread.sleep(benefitTierDelayMs)
                     benefitTierSetCookie()?.let { exchange.responseHeaders.add("Set-Cookie", it) }
                     benefitTierReply()
                 }
                 "/ListModels" -> 200 to wireList(wireList(wire(0 to value("models/gemini-4-neon"), 3 to value("Neon"), 6 to value(65_536),
                     7 to wireList(value("generateContent")), 64 to wireList(value(1), value(91)), 85 to value(1_048_576)))).toString()
                 else -> {
+                    onGenerationRequest?.invoke(request)
                     val callNum = calls.incrementAndGet()
                     onGenerationTierHeader(exchange.requestHeaders.getFirst("x-aistudio-g1-tier"))
                     val reply = generationReply?.invoke(exchange.requestHeaders.getFirst("Cookie").orEmpty()) ?: when {
@@ -1238,6 +1466,7 @@ class LocalGatewayTest {
             exchange.sendResponseHeaders(code, bytes.size.toLong())
             exchange.responseBody.use { it.write(bytes) }
         }
+        if (benefitTierDelayMs > 0L) remote.setExecutor(Executors.newCachedThreadPool())
         remote.start()
         val config = settings(GatewayConfig(port = port, ipv6Loopback = false, saveCaptures = true))
         val state = GatewayState(GatewayPreferences(config, accounts)) {}
@@ -1265,9 +1494,12 @@ class LocalGatewayTest {
             captures,
             "http://127.0.0.1:${remote.address.port}",
             socketFactory = upstreamSocketFactory,
+            tierProbeTimeoutMs = tierProbeTimeoutMs,
         )
-        val gateway = LocalGateway(state, upstream, invocations, logs, captures, power)
+        val gateway = LocalGateway(state, upstream, invocations, logs, captures, power,
+            localPreHeaderKeepaliveMs = localPreHeaderKeepaliveMs, preTokenKeepaliveMs = preTokenKeepaliveMs)
         try {
+            val startedAt = System.nanoTime()
             for (attempt in 1..5) {
                 try {
                     gateway.start()
@@ -1278,6 +1510,7 @@ class LocalGatewayTest {
                     state.update { it.copy(config = it.config.copy(port = freshPort)) }
                 }
             }
+            onGatewayStarted((System.nanoTime() - startedAt) / 1_000_000L)
             test(Fixture(config.apiKey, calls, invocations, captures, gateway, state))
         } finally {
             gateway.stop()

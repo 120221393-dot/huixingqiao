@@ -153,6 +153,7 @@ data class GatewayConfig(
     val compatibleRoutes: Boolean = true,
     val sseKeepalive: Boolean = true,
     val tunnelPreHeaderKeepalive: Boolean = true,
+    val keepAwake: Boolean = true,
     val cloudflareTunnelEnabled: Boolean = false,
     val cloudflareTunnelToken: String = "",
     val cloudflareTunnelConnections: Int = 1,
@@ -254,6 +255,16 @@ data class GatewayPreferences(
     val accounts: List<Account> = emptyList(),
     val pendingProfileDeletes: Set<String> = emptySet(),
     val regionPause: String? = null,
+    /** Vertex Express (`ver-` models) keys. Served by the same gateway service as the account pool. */
+    val vertexKeys: List<VertexKey> = emptyList(),
+    /** Timestamp (ms) when the user accepted the Express Mode terms for the in-app auto-key flow. */
+    val vertexAutoTermsAcceptedAt: Long = 0L,
+    /** Timestamp (ms) of the last successful auto-key extraction; later runs may skip the consent screen. */
+    val vertexAutoAuthorizedAt: Long = 0L,
+    /** Robin channel (`rb-` models) Google accounts authorized through the Gemini app OAuth flow. */
+    val robinAccounts: List<RobinAccount> = emptyList(),
+    /** Gemini API free-tier keys (`ai-` models, `AIza.` prefix) served on the same gateway service. */
+    val geminiApiKeys: List<GeminiApiKey> = emptyList(),
 )
 
 class GatewayState(initial: GatewayPreferences, private val persist: suspend (GatewayPreferences) -> Unit) {

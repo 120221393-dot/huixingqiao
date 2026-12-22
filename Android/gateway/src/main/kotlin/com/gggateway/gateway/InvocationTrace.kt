@@ -10,6 +10,27 @@ import java.io.InputStream
 import java.io.Reader
 import java.util.Locale
 
+private const val THOUGHT_PREVIEW_CHARS = 1600
+private const val ANSWER_PREVIEW_CHARS = 800
+private const val LIVE_PUBLISH_INTERVAL_MS = 150L
+
+/** Keeps only the newest [limit] characters (plus a bounded overrun) while counting every received character. */
+private class RollingText(private val limit: Int) {
+    private val builder = StringBuilder()
+    var total: Long = 0L
+        private set
+
+    fun append(text: String) {
+        if (text.isEmpty()) return
+        total += text.length
+        builder.append(text)
+        if (builder.length > limit * 2) builder.delete(0, builder.length - limit)
+    }
+
+    fun tail(): String =
+        if (builder.length <= limit) builder.toString() else builder.substring(builder.length - limit)
+}
+
 internal class InvocationTrace(
     private val store: InvocationStore,
     initial: InvocationRecord,
@@ -22,6 +43,8 @@ internal class InvocationTrace(
     private var errorStatus: String? = null
     private val seenToolCallIds = HashSet<String>()
     private val seenGroundingUrls = HashSet<String>()
+    private val thoughtText = RollingText(THOUGHT_PREVIEW_CHARS)
+    private val answerText = RollingText(ANSWER_PREVIEW_CHARS)
     var record = initial
         private set
     val durationMs: Long get() = clockMs()
@@ -225,6 +248,7 @@ internal class InvocationTrace(
     }
 
     fun observe(chunk: GenerationChunk) {
+        val publishedBefore = lastPublished
         val hasRenderablePart = chunk.parts.any { part ->
             !part["text"].text.isNullOrEmpty() ||
                 part["inlineData"].present != null ||
@@ -255,6 +279,23 @@ internal class InvocationTrace(
                 val uri = raw[0][0].text?.trim()?.takeIf(String::isNotEmpty) ?: continue
                 seenGroundingUrls.add(uri.takeUtf16Safe(2_048))
                 if (seenGroundingUrls.size >= 256) break
+            }
+        }
+        // Live preview: keep the newest thought / answer text so the app can show what the model is doing
+        // while the client (e.g. SillyTavern) is still waiting for visible content.
+        var livePhase = record.livePhase
+        for (part in chunk.parts) {
+            val text = part["text"].text
+            if (!text.isNullOrEmpty()) {
+                if (part["thought"].boolean == true) {
+                    thoughtText.append(text)
+                    livePhase = "thinking"
+                } else {
+                    answerText.append(text)
+                    livePhase = "answering"
+                }
+            } else if (!part["functionCall"]["name"].text.isNullOrBlank()) {
+                livePhase = "tool"
             }
         }
         val usage = chunk.usage
@@ -289,7 +330,12 @@ internal class InvocationTrace(
             totalTokens = usage?.let { maxOf(record.totalTokens ?: 0L, it.total) } ?: record.totalTokens,
             generationStartMs = startMs,
             generationStartTokens = startTokens,
-            generationEndMs = endMs).let { updated ->
+            generationEndMs = endMs,
+            livePhase = livePhase,
+            thoughtPreview = thoughtText.tail(),
+            answerPreview = answerText.tail(),
+            thoughtChars = thoughtText.total,
+            answerChars = answerText.total).let { updated ->
             val attempts = updated.quotaAttempts
             val accId = updated.accountId
             if (attempts != null && accId != null) {
@@ -307,7 +353,9 @@ internal class InvocationTrace(
         if (previousGroundingCount == 0 && seenGroundingUrls.isNotEmpty()) {
             event("搜索来源", "收到搜索来源")
         }
-        if (durationMs - lastPublished > 250) update { it }
+        // Publish at most every 150 ms, but always flush when something was already published during this
+        // chunk (first-content / tool events), otherwise the fresh live text would wait for the next chunk.
+        if (durationMs - publishedBefore > LIVE_PUBLISH_INTERVAL_MS || lastPublished != publishedBefore) update { it }
     }
 
     fun returningBufferedResponse() {
@@ -340,7 +388,9 @@ internal class InvocationTrace(
         val sanitized = error?.let(DiagnosticRedaction::sanitize)?.takeUtf16Safe(4096)
         val completed = record.copy(status = status, httpStatus = httpStatus, error = sanitized, durationMs = durationMs,
             clientFinishReason = clientFinishReason, errorStatus = errorStatus,
-            captureId = captureId, groundingSources = grounding,
+            captureId = captureId, groundingSources = grounding, livePhase = "",
+            thoughtPreview = thoughtText.tail(), answerPreview = answerText.tail(),
+            thoughtChars = thoughtText.total, answerChars = answerText.total,
             events = appendEvent(record.events, InvocationEvent(durationMs, label, sanitized?.takeUtf16Safe(512) ?: "HTTP $httpStatus")))
         store.finish(completed)
     }

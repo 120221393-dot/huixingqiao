@@ -12,16 +12,22 @@ val devSigningValues = listOf("ANDROID_DEV_KEYSTORE_PATH", "ANDROID_DEV_KEYSTORE
     .associateWith { providers.environmentVariable(it).orNull }
 val releaseRepository = providers.environmentVariable("GG_RELEASE_REPOSITORY").orElse("GoldenglowMeow/GGGateway")
 
+// 网络代理内核 libbox 默认只打包 arm64-v8a（真机），x86_64 模拟器调试时传 -PproxyAbis=arm64-v8a,x86_64
+val proxyAbis = ((project.findProperty("proxyAbis") as String?) ?: "arm64-v8a")
+    .split(",").map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+val excludedProxyAbis = listOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64") - proxyAbis
+
 android {
     namespace = "com.gggateway.app"
     compileSdk = 36
+    buildToolsVersion = "36.0.0"
 
     defaultConfig {
         applicationId = "com.gggateway.app"
         minSdk = 29
         targetSdk = 36
-        versionCode = 12
-        versionName = "0.2.4"
+        versionCode = 55
+        versionName = "0.3.42"
         resValue("string", "gg_release_repository", releaseRepository.get())
     }
 
@@ -61,6 +67,8 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     packaging.dex.useLegacyPackaging = true
+    packaging.jniLibs.useLegacyPackaging = true
+    packaging.jniLibs.excludes += excludedProxyAbis.map { "**/$it/libbox.so" }
     packaging.resources.excludes += setOf(
         "META-INF/INDEX.LIST",
         "META-INF/DEPENDENCIES",
@@ -113,4 +121,6 @@ dependencies {
     implementation("androidx.core:core-ktx:1.17.0")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.4")
     implementation("androidx.webkit:webkit:1.15.0")
+    implementation(files("libs/libbox.aar"))
+    implementation(files("libs/snakeyaml-2.2.jar"))
 }

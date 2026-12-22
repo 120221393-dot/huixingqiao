@@ -625,6 +625,39 @@ class ProtocolTest {
         assertEquals(listOf("stale-acc"), staleState.candidates(staleLatestCatalog, "gemini-3.8-flash").map { it.id })
     }
 
+    @Test fun everyPlayModelGetsContinuationBudget() {
+        fun row(id: String, capabilities: List<Int>, maxOutput: Long, declared: Long? = null): JsonArray = wire(
+            0 to value("models/$id"),
+            3 to value(id),
+            6 to value(maxOutput),
+            7 to wireList(value("generateContent")),
+            64 to JsonArray(capabilities.map { requireNotNull(value(it)) }),
+            78 to wire(3 to value(2)),
+            85 to declared?.let { value(it) },
+        )
+
+        val parsed = Catalog.parse(")]}'\n" + wireList(JsonArray(listOf(
+            row("gemini-3.8-flash", listOf(1, 25, 52), 65_536),
+            row("gemma-4-26b-a4b-it", listOf(1), 32_768),
+            row("gemini-4-neon", listOf(1, 25, 52, 91), 65_536, declared = 1_048_576),
+        ))).toString()).associateBy { it.name }
+        for (name in listOf("gemini-3.8-flash", "gemma-4-26b-a4b-it", "gemini-4-neon")) {
+            val model = assertNotNull(parsed[name])
+            assertEquals(1_048_576L, model.continuationLimit, "$name should auto-continue long output")
+            assertNotNull(OutputContinuation.create(model, JsonArray(emptyList())), "$name should create a continuation")
+        }
+        assertEquals(65_536L, parsed["gemini-3.8-flash"]?.outputLimit)
+        assertEquals(32_768L, parsed["gemma-4-26b-a4b-it"]?.outputLimit)
+
+        // Built-in fallback (no discovered models) enables continuation for every bundled Playground model too.
+        val defaults = Catalog.merge(emptyList())
+        for (name in listOf("gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-4-carbon", "gemini-helium")) {
+            val model = assertNotNull(defaults.resolve(name)).model
+            assertEquals(Catalog.DEFAULT_CONTINUATION_LIMIT, model.continuationLimit)
+            assertNotNull(OutputContinuation.create(model, JsonArray(emptyList())))
+        }
+    }
+
     @Test fun requestConversionUsesRealCatalogThinkingLevelsForUnknownAndRestrictedModels() {
         val nova = CatalogModel("gemini-5-nova", thinkingLevels = listOf("LOW", "HIGH", "XHIGH"))
         val restrictedNeon = CatalogModel("gemini-4-neon", thinkingLevels = listOf("LOW", "MEDIUM", "HIGH"))

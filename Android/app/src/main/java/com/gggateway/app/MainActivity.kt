@@ -105,6 +105,7 @@ import com.gggateway.gateway.Account
 import com.gggateway.gateway.AccountTier
 import com.gggateway.gateway.Appearance
 import com.gggateway.gateway.GatewayPhase
+import com.gggateway.gateway.VertexModels
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -142,8 +143,12 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-internal enum class MainTab(val title: String, val icon: ImageVector) {
-    DASHBOARD("概览", Icons.Outlined.Home), ACCOUNTS("账号", Icons.Outlined.Person), RECORDS("记录", Icons.AutoMirrored.Outlined.List), SETTINGS("设置", Icons.Outlined.Settings)
+internal enum class MainTab(val title: String, val icon: ImageVector, val label: String = title) {
+    DASHBOARD("概览", Icons.Outlined.Home),
+    ACCOUNTS("账号", Icons.Outlined.Person),
+    RECORDS("记录", Icons.AutoMirrored.Outlined.List),
+    PROXY("网络代理", BridgeIcons.Globe, "代理"),
+    SETTINGS("设置", Icons.Outlined.Settings),
 }
 
 internal fun Account.needsAttention(storageUnavailable: Boolean): Boolean =
@@ -173,6 +178,11 @@ internal sealed interface Page {
     data object SettingsCaptures : Page { override val title = "请求与响应" }
     data object SettingsAbout : Page { override val title = "关于" }
     data object QuotaSettings : Page { override val title = "配额上限" }
+    data object VertexKeys : Page { override val title = "Vertex Express 渠道" }
+    data object VertexAutoKey : Page { override val title = "自动获取 Vertex Key" }
+    data object GeminiApiKeys : Page { override val title = "Gemini API 免费 Key" }
+    data object RobinAccounts : Page { override val title = "Robin 渠道" }
+    data object RobinAuth : Page { override val title = "授权 Robin 账号" }
     data class QuotaEdit(val upstreamModel: String, val tier: AccountTier) : Page { override val title = "编辑上限" }
 }
 
@@ -188,6 +198,7 @@ internal class BridgeNavigation {
     private val history = mutableStateListOf<Page>()
     var tab by mutableStateOf(MainTab.DASHBOARD)
     var accountSegment by mutableStateOf(AccountSegment.ACCOUNTS)
+    var quotaChannel by mutableStateOf(QuotaChannel.POOL)
     var quotaAccountId by mutableStateOf<String?>(null)
     var todayAccount by mutableStateOf<String?>(null)
     var recordSection by mutableStateOf(RecordSection.CALLS)
@@ -297,6 +308,7 @@ internal class BridgeNavigation {
     }
     fun openQuotas(accountId: String? = null) {
         quotaAccountId = accountId
+        quotaChannel = QuotaChannel.POOL
         accountSegment = AccountSegment.MODELS
         sorting = false
         select(MainTab.ACCOUNTS)
@@ -326,6 +338,11 @@ private fun BridgeApp(runtime: BridgeRuntime, nav: BridgeNavigation) {
     val catalogAccounts = remember(settings.accounts, unsupportedAccountIds) {
         settings.accounts.filter { it.id !in unsupportedAccountIds }
     }
+    val extraModels = remember(settings.vertexKeys, settings.robinAccounts, settings.geminiApiKeys) {
+        (if (settings.vertexKeys.any { it.key.isNotBlank() }) VertexModels.list() else emptyList()) +
+            runtime.robin.models() +
+            (if (settings.geminiApiKeys.any { it.key.isNotBlank() }) com.gggateway.gateway.GeminiApiModels.list() else emptyList())
+    }
     val attention = remember(settings.accounts, unsupportedAccountIds) {
         settings.accounts.count { it.needsAttention(it.id in unsupportedAccountIds) }
     }
@@ -334,7 +351,6 @@ private fun BridgeApp(runtime: BridgeRuntime, nav: BridgeNavigation) {
     val requested by runtime.serviceRequested.collectAsStateWithLifecycle()
     val issue by runtime.issue.collectAsStateWithLifecycle()
     val updatePrompt by runtime.updateChecker.activePrompt.collectAsStateWithLifecycle()
-    val uriHandler = LocalUriHandler.current
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
     val tabState = rememberSaveableStateHolder()
@@ -415,7 +431,7 @@ private fun BridgeApp(runtime: BridgeRuntime, nav: BridgeNavigation) {
                                     val captures by runtime.captures.summaries.collectAsStateWithLifecycle()
                                     captures.firstOrNull { it.id == page.id }?.model?.takeIf(String::isNotBlank) ?: page.title
                                 }
-                                null -> if (nav.tab == MainTab.ACCOUNTS) "账号池" else nav.tab.title
+                                null -> if (nav.tab == MainTab.ACCOUNTS) "账号与额度" else nav.tab.title
                                 else -> page.title
                             }
                             Text(title, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -433,7 +449,7 @@ private fun BridgeApp(runtime: BridgeRuntime, nav: BridgeNavigation) {
                         },
                         actions = {
                             when (val page = nav.page) {
-                                Page.Models -> CatalogToolbar(catalogAccounts, phase)
+                                Page.Models -> CatalogToolbar(catalogAccounts, phase, extraModels)
                                 Page.Key -> KeyEditorToolbar(runtime, nav, settings.config)
                                 Page.CloudflareTunnel -> CloudflareTunnelToolbar(runtime, nav)
                                 is Page.Invocation -> IconButton(onClick = {
@@ -469,15 +485,15 @@ private fun BridgeApp(runtime: BridgeRuntime, nav: BridgeNavigation) {
                                         }
                                     }) { Icon(tab.icon, null) }
                                 } else Icon(tab.icon, null)
-                            }, label = { Text(tab.title) }) }
+                            }, label = { Text(tab.label) }) }
                     }
                 },
                 snackbarHost = { SnackbarHost(snackbar) },
             ) { padding ->
                 Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
                     when (val page = nav.page) {
-                        Page.Models -> ModelDirectory(runtime, nav, catalogAccounts, phase, toggle)
-                        is Page.Model -> ModelDetail(catalogAccounts, page.id)
+                        Page.Models -> ModelDirectory(runtime, nav, catalogAccounts, phase, toggle, extraModels)
+                        is Page.Model -> ModelDetail(catalogAccounts, page.id, extraModels)
                         Page.Add -> AddAccountScreen(runtime, nav, settings.accounts.size)
                         is Page.Login -> LoginScreen(runtime, nav, page)
                         is Page.Import -> CookieScreen(runtime, nav, page)
@@ -496,12 +512,18 @@ private fun BridgeApp(runtime: BridgeRuntime, nav: BridgeNavigation) {
                         Page.SettingsAbout -> SettingsAboutScreen(runtime)
                         Page.QuotaSettings -> QuotaSettingsScreen(runtime, nav, catalogAccounts)
                         is Page.QuotaEdit -> QuotaEditScreen(runtime, nav, page)
+                        Page.VertexKeys -> VertexKeysScreen(runtime, nav)
+                        Page.VertexAutoKey -> VertexAutoKeyScreen(runtime, nav)
+                        Page.GeminiApiKeys -> GeminiApiKeysScreen(runtime, nav)
+                        Page.RobinAccounts -> RobinAccountsScreen(runtime, nav)
+                        Page.RobinAuth -> RobinLoginScreen(runtime, nav)
                         null -> when (nav.tab) {
                             MainTab.DASHBOARD -> tabState.SaveableStateProvider(MainTab.DASHBOARD.name) {
                                 Dashboard(runtime, nav, phase, requested, transition, settings, unsupportedAccountIds, toggle)
                             }
                             MainTab.ACCOUNTS -> AccountsScreen(runtime, nav, phase, settings, unsupportedAccountIds, catalogAccounts)
                             MainTab.RECORDS -> tabState.SaveableStateProvider(MainTab.RECORDS.name) { RecordsScreen(runtime, nav) }
+                            MainTab.PROXY -> tabState.SaveableStateProvider(MainTab.PROXY.name) { ProxyScreen() }
                             MainTab.SETTINGS -> SettingsScreen(runtime, nav, settings.config)
                         }
                     }
@@ -537,41 +559,10 @@ private fun BridgeApp(runtime: BridgeRuntime, nav: BridgeNavigation) {
             }
             val prompt = updatePrompt
             if (issue == null && nav.pendingRelogin == null && !confirmLoginExit && prompt != null) {
-                AlertDialog(
-                    onDismissRequest = { runtime.updateChecker.ignoreForSession(prompt.version) },
-                    title = { Text("发现新版本") },
-                    text = { Text("检测到新版本 v${prompt.version}（当前版本 v${prompt.installedVersion}）。") },
-                    confirmButton = {
-                        val compactPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
-                        FlowRow(
-                            Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
-                            TextButton(
-                                onClick = { runtime.updateChecker.skip(prompt.version) },
-                                contentPadding = compactPadding,
-                                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant),
-                            ) {
-                                Text("跳过此版本", maxLines = 1, softWrap = false)
-                            }
-                            TextButton(
-                                onClick = { runtime.updateChecker.ignoreForSession(prompt.version) },
-                                contentPadding = compactPadding,
-                            ) {
-                                Text("本次忽略", maxLines = 1, softWrap = false)
-                            }
-                            TextButton(
-                                onClick = {
-                                    runtime.updateChecker.ignoreForSession(prompt.version)
-                                    runCatching { uriHandler.openUri(prompt.url) }.onFailure { toast("无法打开下载页") }
-                                },
-                                contentPadding = compactPadding,
-                            ) {
-                                Text("前往下载", fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
-                            }
-                        }
-                    },
+                UpdateAvailableDialog(
+                    prompt = prompt,
+                    checker = runtime.updateChecker,
+                    installer = runtime.updateInstaller,
                 )
             }
         }

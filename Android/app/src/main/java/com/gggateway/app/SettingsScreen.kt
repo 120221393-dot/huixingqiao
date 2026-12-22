@@ -8,7 +8,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -128,6 +130,7 @@ internal fun SettingsScreen(runtime: BridgeRuntime, nav: BridgeNavigation, confi
     val captureIndex by runtime.captures.summaries.collectAsStateWithLifecycle()
     val captureBytes = remember(captureIndex) { captureIndex.sumOf { it.byteSize } }
     val updateStatus by runtime.updateChecker.status.collectAsStateWithLifecycle()
+    val preferences by runtime.state.state.collectAsStateWithLifecycle()
 
     var showReset by remember { mutableStateOf(false) }
     var recovering by remember { mutableStateOf(false) }
@@ -176,7 +179,24 @@ internal fun SettingsScreen(runtime: BridgeRuntime, nav: BridgeNavigation, confi
             SettingsSummary(shortVersion, monospacedDigits = true)
         }
     }
-
+    val vertexSummary = remember(preferences.vertexKeys) {
+        val count = preferences.vertexKeys.count { it.key.isNotBlank() }
+        if (count == 0) SettingsSummary("未配置", tone = SettingsTone.WARNING)
+        else SettingsSummary("$count 个 Key · ver- 模型可用", tone = SettingsTone.POSITIVE, showDot = true)
+    }
+    val robinSummary = remember(preferences.robinAccounts) {
+        val usable = preferences.robinAccounts.count { it.signedIn && !it.loginRequired && it.enabled }
+        when {
+            preferences.robinAccounts.isEmpty() -> SettingsSummary("未授权", tone = SettingsTone.WARNING)
+            usable == 0 -> SettingsSummary("需要重新授权", tone = SettingsTone.WARNING)
+            else -> SettingsSummary("$usable / ${preferences.robinAccounts.size} 个账号 · rb- 模型可用", tone = SettingsTone.POSITIVE, showDot = true)
+        }
+    }
+    val geminiApiSummary = remember(preferences.geminiApiKeys) {
+        val count = preferences.geminiApiKeys.count { it.key.isNotBlank() }
+        if (count == 0) SettingsSummary("未配置", tone = SettingsTone.WARNING)
+        else SettingsSummary("$count 个 Key · ai- 模型可用", tone = SettingsTone.POSITIVE, showDot = true)
+    }
     LazyColumn(
         Modifier.fillMaxSize().imePadding(),
         contentPadding = PaddingValues(16.dp),
@@ -229,6 +249,27 @@ internal fun SettingsScreen(runtime: BridgeRuntime, nav: BridgeNavigation, confi
                 title = "模型配额",
                 summary = quotaSummary,
                 onClick = { nav.open(Page.QuotaSettings) },
+            )
+            SettingsGroupDivider(hasIcon = true)
+            SettingsNavigationRow(
+                icon = BridgeIcons.Vertex,
+                title = "Vertex Express 渠道",
+                summary = vertexSummary,
+                onClick = { nav.open(Page.VertexKeys) },
+            )
+            SettingsGroupDivider(hasIcon = true)
+            SettingsNavigationRow(
+                icon = BridgeIcons.Key,
+                title = "Gemini API 免费 Key",
+                summary = geminiApiSummary,
+                onClick = { nav.open(Page.GeminiApiKeys) },
+            )
+            SettingsGroupDivider(hasIcon = true)
+            SettingsNavigationRow(
+                icon = BridgeIcons.Bolt,
+                title = "Robin 渠道（Gemini App）",
+                summary = robinSummary,
+                onClick = { nav.open(Page.RobinAccounts) },
             )
         }
 
@@ -342,7 +383,7 @@ internal fun SettingsAccessScreen(runtime: BridgeRuntime, nav: BridgeNavigation,
             ToggleSetting("流式空闲心跳", config.sseKeepalive) { enabled ->
                 save { it.copy(sseKeepalive = enabled) }
             }
-            SettingsDescription("模型长时间思考或停顿时定时发送保活信号，防止流式连接被代理断开。")
+            SettingsDescription("模型长时间思考或首字返回慢时定时发送保活信号，并提前响应流式请求，防止被客户端或代理判为连接失败。")
         }
 
         settingsSection("API Key", "开启局域网访问或隧道时 API Key 不能为空。") {
@@ -534,6 +575,12 @@ internal fun SettingsBackgroundScreen(runtime: BridgeRuntime, config: GatewayCon
     ) {
         settingsSection("电池优化") {
             BatteryOptimizationSetting(runtime)
+        }
+        settingsSection("锁屏保持连接") {
+            ToggleSetting("持续保持唤醒与 WLAN", config.keepAwake) { enabled ->
+                save { it.copy(keepAwake = enabled) }
+            }
+            SettingsDescription("服务运行期间保持 CPU 与 WLAN 唤醒，避免锁屏空闲时被系统休眠导致客户端断联；会比默认略增耗电。")
         }
         settingsSection(
             "悬浮窗保活",
@@ -815,10 +862,8 @@ internal fun SettingsAboutScreen(runtime: BridgeRuntime) {
                 AboutRepositoryRow(repoUrl)
             }
         }
-        if (runtime.updateChecker.isEnabled) {
-            settingsSection("软件更新") {
-                AboutUpdateRows(runtime.updateChecker)
-            }
+        settingsSection("软件更新") {
+            AboutUpdateRows(runtime.updateChecker)
         }
     }
 }
@@ -870,7 +915,11 @@ private fun AboutUpdateRows(checker: AppUpdateChecker) {
     val toast = LocalToast.current
     val autoCheck by checker.autoCheckEnabled.collectAsStateWithLifecycle()
     val status by checker.status.collectAsStateWithLifecycle()
+    val repository by checker.repository.collectAsStateWithLifecycle()
     val checking = status == ReleaseUpdateCoordinator.Status.Checking
+
+    RepositorySetting(repository, checker::setRepository)
+    HorizontalDivider()
 
     ToggleSetting("自动检查更新", autoCheck) { checker.setAutoCheckEnabled(it) }
     HorizontalDivider()
@@ -932,6 +981,28 @@ private fun AboutUpdateRows(checker: AppUpdateChecker) {
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+        }
+    }
+}
+
+@Composable
+private fun RepositorySetting(current: String, save: (String) -> Unit) {
+    var draft by remember(current) { mutableStateOf(current) }
+    val focus = LocalFocusManager.current
+    Column {
+        OutlinedTextField(
+            value = draft,
+            onValueChange = { draft = it },
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("更新源仓库") },
+            placeholder = { Text("用户名/仓库名") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+            keyboardActions = KeyboardActions(onDone = { save(draft.trim()); focus.clearFocus() }),
+            supportingText = { Text("GitHub 仓库，格式「用户名/仓库名」，改成你自己的仓库即可") },
+        )
+        if (draft.trim() != current && draft.trim().isNotBlank()) {
+            TextButton(onClick = { save(draft.trim()); focus.clearFocus() }) { Text("保存更新源") }
         }
     }
 }
@@ -1125,30 +1196,38 @@ private fun SettingsNavigationRow(
     summary: SettingsSummary,
     onClick: () -> Unit,
 ) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .heightIn(min = 54.dp)
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        SettingsRowIcon(icon)
-        Text(
-            text = title,
-            style = MaterialTheme.typography.bodyLarge,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-        )
-        SettingsSummaryText(summary)
-        Icon(
-            imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowRight,
-            contentDescription = null,
-            modifier = Modifier.size(20.dp),
-            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-        )
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val summaryMaxWidth = maxWidth * 0.40f
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onClick)
+                .heightIn(min = 54.dp)
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            SettingsRowIcon(icon)
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyLarge,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Box(
+                modifier = Modifier.widthIn(max = summaryMaxWidth),
+                contentAlignment = Alignment.CenterEnd,
+            ) {
+                SettingsSummaryText(summary)
+            }
+            Icon(
+                imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+                contentDescription = null,
+                modifier = Modifier.size(20.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+            )
+        }
     }
 }
 

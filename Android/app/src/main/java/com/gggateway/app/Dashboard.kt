@@ -17,6 +17,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -52,6 +54,7 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Warning
@@ -117,14 +120,18 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.gggateway.gateway.Account
 import com.gggateway.gateway.AccountTier
 import com.gggateway.gateway.Catalog
+import com.gggateway.gateway.CatalogEntry
+import com.gggateway.gateway.CatalogModel
 import com.gggateway.gateway.CloudflareTunnelPhase
 import com.gggateway.gateway.GatewayPhase
 import com.gggateway.gateway.GatewayPreferences
 import com.gggateway.gateway.InvocationRecord
 import com.gggateway.gateway.InvocationStatus
 import com.gggateway.gateway.LocalApiKey
-import com.gggateway.gateway.ModelFamily
 import com.gggateway.gateway.QuotaDay
+import com.gggateway.gateway.RobinModels
+import com.gggateway.gateway.VertexModels
+import com.gggateway.gateway.GeminiApiModels
 import com.gggateway.gateway.preferredLanIPv4
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -135,7 +142,6 @@ import java.time.ZoneId
 import java.util.Locale
 
 private const val OVERVIEW_HEADER = "overview-header"
-private val metricTextSize = TextAutoSize.StepBased(minFontSize = 13.sp, maxFontSize = 20.sp)
 
 private enum class OverviewStatus(val label: String) {
     STOPPED("未运行"), STARTING("启动中"), RUNNING("运行中"), PAUSED("调用已暂停");
@@ -158,6 +164,10 @@ internal fun Dashboard(runtime: BridgeRuntime, nav: BridgeNavigation, phase: Gat
     val quota = quotaTime()
     val today = history(runtime, QuotaDay.start(quota).toEpochMilli())
     val recent = recentCalls(runtime)
+    val liveInvocations by runtime.invocations.visible.collectAsStateWithLifecycle()
+    val activeCalls = remember(liveInvocations) {
+        liveInvocations.values.filter { it.status == InvocationStatus.ACTIVE }.sortedBy { it.startedAt }
+    }
     val running = requested && phase == GatewayPhase.RUNNING
     val starting = requested && (transitioning || phase != GatewayPhase.RUNNING)
     val serviceStatus = when {
@@ -182,6 +192,16 @@ internal fun Dashboard(runtime: BridgeRuntime, nav: BridgeNavigation, phase: Gat
     val deadlines = remember(accounts) { accounts.flatMap { account -> account.cooldowns.values.map { it.until } } }
     val now = deadlineClock(deadlines)
     val available = preferences.availableAccountCount(now, unsupportedAccountIds)
+    val robinAccounts = preferences.robinAccounts
+    val vertexKeys = remember(preferences.vertexKeys) { preferences.vertexKeys.filter { it.key.isNotBlank() } }
+    val geminiApiKeys = remember(preferences.geminiApiKeys) { preferences.geminiApiKeys.filter { it.key.isNotBlank() } }
+    val channelNow = maxOf(now, System.currentTimeMillis())
+    val vertexStatuses = remember(preferences.vertexKeys, channelNow) { runtime.vertex.keyStatuses(channelNow) }
+    val robinStatuses = remember(robinAccounts, channelNow) { runtime.robin.statuses(channelNow) }
+    val geminiApiStatuses = remember(preferences.geminiApiKeys, channelNow) { runtime.geminiApi.keyStatuses(channelNow) }
+    val usableVertexKeys = vertexStatuses.count { !it.cooling }
+    val usableRobinAccounts = robinStatuses.count { it.enabled && it.signedIn && !it.loginRequired && !it.cooling }
+    val usableGeminiApiKeys = geminiApiStatuses.count { !it.cooling }
     val attention = remember(accounts, unsupportedAccountIds) {
         accounts.filter { it.needsAttention(it.id in unsupportedAccountIds) }
     }
@@ -373,65 +393,120 @@ internal fun Dashboard(runtime: BridgeRuntime, nav: BridgeNavigation, phase: Gat
                         }) { Icon(BridgeIcons.Copy, "复制 API Key") }
                     }
                     HorizontalDivider()
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OverviewMetric("可用账号", Modifier.weight(1f)) {
-                            OverviewMetricValue("$available/${accounts.size}")
-                        }
-                        VerticalDivider(Modifier.height(38.dp))
-                        OverviewMetric("本周期调用 ›", Modifier.weight(1f).clip(MaterialTheme.shapes.small).clickable { nav.calls() }) {
-                            OverviewMetricValue(number(today.size), MaterialTheme.colorScheme.primary)
-                        }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.Top) {
+                        OverviewChannelMetric("Playground", available, accounts.size, MaterialTheme.colorScheme.primary, Modifier.weight(1f))
+                        VerticalDivider(Modifier.height(42.dp))
+                        OverviewChannelMetric("Vertex", usableVertexKeys, vertexKeys.size, MaterialTheme.colorScheme.tertiary, Modifier.weight(1f))
+                        VerticalDivider(Modifier.height(42.dp))
+                        OverviewChannelMetric("Robin", usableRobinAccounts, robinAccounts.size, MaterialTheme.colorScheme.secondary, Modifier.weight(1f))
+                        VerticalDivider(Modifier.height(42.dp))
+                        OverviewChannelMetric("Gemini API", usableGeminiApiKeys, geminiApiKeys.size, MaterialTheme.colorScheme.tertiary, Modifier.weight(1f))
+                    }
+                    Row(
+                        Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small).clickable(onClickLabel = "查看本周期调用") { nav.calls() }
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text("本周期调用", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Spacer(Modifier.weight(1f))
+                        Text(
+                            number(today.size),
+                            style = MaterialTheme.typography.titleSmall.copy(fontFeatureSettings = "tnum"),
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Icon(
+                            Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
                     }
                     QuotaDayCaption(quota, showsCountdown = true)
                 }
             }
-            item {
-                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    maxItemsInEachRow = if (LocalDensity.current.fontScale >= 1.5f) 1 else 2) {
-                    DashboardShortcut("添加账号", Icons.Outlined.Add, Modifier.weight(1f),
-                        enabled = !needsRecovery) { nav.open(Page.Add) }
-                    DashboardShortcut("模型目录", BridgeIcons.Processor, Modifier.weight(1f)) { nav.open(Page.Models) }
+            if (activeCalls.isNotEmpty()) {
+                item(key = "live-activity") {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            SectionTitle("实时动态")
+                            DashboardSectionLink("全部记录") { nav.calls() }
+                        }
+                        activeCalls.take(3).forEach { record ->
+                            key(record.id) {
+                                LiveActivityCard(record, onClick = { nav.open(Page.Invocation(record.id)) }, compact = true)
+                            }
+                        }
+                        if (activeCalls.size > 3) {
+                            Text(
+                                "还有 ${activeCalls.size - 3} 个调用进行中",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
                 }
             }
             item {
-                val refreshing by runtime.refreshing.collectAsStateWithLifecycle()
-                val signerStatuses by runtime.signers.pageStatuses.collectAsStateWithLifecycle()
-                val pageStatuses = if (running) signerStatuses else emptyMap()
+                DashboardShortcut("模型目录", BridgeIcons.Processor, Modifier.fillMaxWidth()) { nav.open(Page.Models) }
+            }
+            item {
+                var poolOpen by rememberSaveable { mutableStateOf(false) }
+                var vertexOpen by rememberSaveable { mutableStateOf(false) }
+                var robinOpen by rememberSaveable { mutableStateOf(false) }
+                var geminiOpen by rememberSaveable { mutableStateOf(false) }
+                val catalogAccounts = remember(accounts, unsupportedAccountIds) {
+                    accounts.filter { it.id !in unsupportedAccountIds }
+                }
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        SectionTitle("账号池")
-                        DashboardSectionLink("管理") { nav.select(MainTab.ACCOUNTS) }
+                        SectionTitle("渠道项目（4 个）")
+                        DashboardSectionLink("账号与额度") { nav.select(MainTab.ACCOUNTS) }
                     }
-                    GatewayCard(contentPadding = 12.dp, spacing = 8.dp) {
-                        if (accounts.isEmpty()) {
-                            Text("暂无账号", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        } else {
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically) {
-                                Text("$available / ${accounts.size} 可用",
-                                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                                    color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.SemiBold)
-                                Text(preferences.config.routing.label, style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                            PoolHealth(accounts, now, unsupportedAccountIds, showsLegend = false, pageStatuses = pageStatuses)
-                            accounts.take(4).forEachIndexed { index, account ->
-                                key(account.id) {
-                                    HorizontalDivider()
-                                    val status = accountDisplayStatus(account, now, account.id in unsupportedAccountIds, pageStatuses[account.id])
-                                    AccountActionsMenu(runtime, nav, account, running, refreshing = account.id in refreshing,
-                                        includePrimaryActions = true, trigger = { open ->
-                                            DashboardAccountRow(account, index + 1, status, open)
-                                        })
-                                }
-                            }
-                            if (accounts.size > 4) {
-                                TextButton(onClick = { nav.select(MainTab.ACCOUNTS) }, modifier = Modifier.fillMaxWidth()) {
-                                    Text("查看全部 ${accounts.size} 个账号")
-                                }
-                            }
-                        }
+                    CollapsibleProject(
+                        title = "Playground",
+                        badge = "pg-",
+                        subtitle = "$available / ${accounts.size} 可用 · ${preferences.config.routing.label}",
+                        icon = Icons.Outlined.Person,
+                        tint = MaterialTheme.colorScheme.primary,
+                        expanded = poolOpen,
+                        onToggle = { poolOpen = !poolOpen },
+                    ) {
+                        PoolProjectContent(runtime, nav, phase, catalogAccounts, unsupportedAccountIds)
+                    }
+                    CollapsibleProject(
+                        title = "Vertex Express",
+                        badge = "ver-",
+                        subtitle = "已配置 ${vertexKeys.count { it.key.isNotBlank() }} 个 Key · ${VertexModels.NAMES.size} 个 ver- 模型",
+                        icon = BridgeIcons.Vertex,
+                        tint = MaterialTheme.colorScheme.tertiary,
+                        expanded = vertexOpen,
+                        onToggle = { vertexOpen = !vertexOpen },
+                    ) {
+                        VertexProjectContent(runtime, nav)
+                    }
+                    CollapsibleProject(
+                        title = "Robin 渠道",
+                        badge = "rb-",
+                        subtitle = "已授权 ${robinAccounts.count { it.signedIn && !it.loginRequired }} / ${robinAccounts.size} 个账号 · Gemini App 协议",
+                        icon = BridgeIcons.Globe,
+                        tint = MaterialTheme.colorScheme.primary,
+                        expanded = robinOpen,
+                        onToggle = { robinOpen = !robinOpen },
+                    ) {
+                        RobinProjectContent(runtime, nav)
+                    }
+                    CollapsibleProject(
+                        title = "Gemini API 免费 Key",
+                        badge = "ai-",
+                        subtitle = "已配置 ${geminiApiKeys.size} 个 Key · ${GeminiApiModels.list().size} 个 ai- 模型",
+                        icon = BridgeIcons.Key,
+                        tint = MaterialTheme.colorScheme.tertiary,
+                        expanded = geminiOpen,
+                        onToggle = { geminiOpen = !geminiOpen },
+                    ) {
+                        GeminiApiProjectContent(runtime, nav)
                     }
                 }
             }
@@ -568,7 +643,7 @@ private fun OverviewBrandTitle(
     val markSizeDp = with(density) { (textSp * 1.05f).toDp() }
     val overlapDp = with(density) { (textSp * 0.075f).toDp() }
     val baselineShiftPx = with(density) { (textSp * 0.035f).toPx() }
-    val label = if (!compact && !version.isNullOrBlank()) "GG Gateway 版本 $version" else "GG Gateway"
+    val label = if (!compact && !version.isNullOrBlank()) "汇星桥 版本 $version" else "汇星桥"
     Row(
         modifier = modifier.semantics(mergeDescendants = true) { contentDescription = label },
         verticalAlignment = Alignment.CenterVertically,
@@ -646,17 +721,22 @@ private fun OverviewUptime(startedAt: Long, color: Color, compact: Boolean) {
 }
 
 @Composable
-private fun OverviewMetric(label: String, modifier: Modifier, value: @Composable () -> Unit) {
+private fun OverviewChannelMetric(label: String, available: Int, total: Int, tint: Color, modifier: Modifier = Modifier) {
+    val colors = MaterialTheme.colorScheme
     Column(modifier, verticalArrangement = Arrangement.spacedBy(3.dp)) {
-        value()
-        Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            Box(Modifier.size(6.dp).background(tint, CircleShape))
+            Text(label, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        Text(
+            "$available/$total",
+            maxLines = 1,
+            style = MaterialTheme.typography.titleLarge.copy(fontFeatureSettings = "tnum"),
+            fontWeight = FontWeight.SemiBold,
+            color = if (available > 0) colors.onSurface else colors.onSurfaceVariant,
+        )
     }
-}
-
-@Composable
-private fun OverviewMetricValue(value: String, color: Color = MaterialTheme.colorScheme.onSurface) {
-    Text(value, maxLines = 1, overflow = TextOverflow.Ellipsis, autoSize = metricTextSize, color = color,
-        style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"), fontWeight = FontWeight.Bold)
 }
 
 @Composable
@@ -923,18 +1003,22 @@ private fun tierRequirement(tier: AccountTier, requiresPaidPlan: Boolean = false
 }
 
 @Composable
-internal fun CatalogToolbar(accounts: List<Account>, phase: GatewayPhase) {
+internal fun CatalogToolbar(accounts: List<Account>, phase: GatewayPhase, extraModels: List<CatalogModel> = emptyList()) {
     val context = LocalContext.current
     val toast = LocalToast.current
-    val entries = remember(accounts) { Catalog.merge(accounts).entries }
+    val entries = remember(accounts, extraModels) {
+        val catalog = Catalog.merge(accounts, extraModels)
+        catalog.entries.map { it.model.id } + extraModels.map { it.id }
+    }
     if (phase == GatewayPhase.RUNNING && entries.isNotEmpty()) IconButton(onClick = {
-        copyText(context, "模型 ID", entries.joinToString("\n") { it.model.id })
+        copyText(context, "模型 ID", entries.joinToString("\n"))
         toast("已复制 ${entries.size} 个模型 ID")
     }) { Icon(BridgeIcons.Copy, "复制全部模型 ID") }
 }
 
 @Composable
-internal fun ModelDirectory(runtime: BridgeRuntime, nav: BridgeNavigation, accounts: List<Account>, phase: GatewayPhase, toggle: () -> Unit) {
+internal fun ModelDirectory(runtime: BridgeRuntime, nav: BridgeNavigation, accounts: List<Account>, phase: GatewayPhase, toggle: () -> Unit,
+    extraModels: List<CatalogModel> = emptyList()) {
     if (phase != GatewayPhase.RUNNING) {
         val needsRecovery by runtime.settingsRecoveryRequired.collectAsStateWithLifecycle()
         val webViewIssue by runtime.webViewSupportIssue.collectAsStateWithLifecycle()
@@ -966,15 +1050,21 @@ internal fun ModelDirectory(runtime: BridgeRuntime, nav: BridgeNavigation, accou
         }
         return
     }
-    val catalog = remember(accounts) { Catalog.merge(accounts) }
+    val catalog = remember(accounts, extraModels) { Catalog.merge(accounts, extraModels) }
+    val entries = remember(catalog) { catalog.entries + catalog.vertexModels.map { CatalogEntry(it, emptySet()) } }
     var query by rememberSaveable { mutableStateOf("") }
-    var filter by rememberSaveable { mutableStateOf(ModelFamily.ALL) }
+    var poolExpanded by rememberSaveable { mutableStateOf(true) }
+    var vertexExpanded by rememberSaveable { mutableStateOf(true) }
+    var robinExpanded by rememberSaveable { mutableStateOf(true) }
+    var geminiExpanded by rememberSaveable { mutableStateOf(true) }
     val toast = LocalToast.current
     val context = LocalContext.current
     val focus = LocalFocusManager.current
     val search = query.trim()
-    val filtered = remember(catalog, filter, search) {
-        catalog.entries.filter { filter.includes(it.model) && (it.model.id.contains(search, true) || it.model.displayName.contains(search, true)) }
+    val filtered = remember(entries, search) {
+        entries.filter {
+            search.isEmpty() || it.model.id.contains(search, true) || it.model.displayName.contains(search, true)
+        }
     }
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
         OutlinedTextField(value = query, onValueChange = { query = it }, placeholder = { Text("搜索模型名称或 ID") },
@@ -984,48 +1074,143 @@ internal fun ModelDirectory(runtime: BridgeRuntime, nav: BridgeNavigation, accou
             } else null,
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
             keyboardActions = KeyboardActions(onDone = { focus.clearFocus() }),
-            singleLine = true, modifier = Modifier.fillMaxWidth())
-        FlowRow(Modifier.fillMaxWidth().padding(vertical = 3.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            ModelFamily.entries.forEach { family ->
-                val text = if (family == ModelFamily.ALL) "${family.label} ${catalog.entries.size}" else family.label
-                FilterChip(selected = filter == family, onClick = { filter = family }, label = { Text(text) })
-            }
-        }
+            singleLine = true, modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp))
         LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(bottom = 16.dp)) {
             if (catalog.usesDefaults) item {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    val secondary = MaterialTheme.colorScheme.onSurfaceVariant
-                    Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Outlined.Info, contentDescription = null, modifier = Modifier.size(15.dp), tint = secondary)
-                        Text("当前使用内置模型列表", color = secondary, style = MaterialTheme.typography.bodySmall)
-                    }
-                    Text("获取到账号模型目录后会自动更新。", color = secondary, style = MaterialTheme.typography.labelSmall)
+                val secondary = MaterialTheme.colorScheme.onSurfaceVariant
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(top = 4.dp)) {
+                    Icon(Icons.Outlined.Info, contentDescription = null, modifier = Modifier.size(13.dp), tint = secondary)
+                    Text("当前使用内置模型列表，获取到账号模型目录后会自动更新", color = secondary, style = MaterialTheme.typography.labelSmall)
                 }
             }
-            if (filtered.isEmpty()) item { EmptyContent("没有匹配的模型") }
-            items(filtered, key = { it.model.id }) { entry ->
-                GatewayCard(Modifier.clip(MaterialTheme.shapes.large).clickable { nav.open(Page.Model(entry.model.id)) }) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            val secondary = MaterialTheme.colorScheme.onSurfaceVariant
-                            val limitStyle = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum")
-                            ModelTitle(entry.model.displayName, entry.requiresTier, entry.model.effectiveRequiresPaidPlan, MaterialTheme.typography.bodyLarge)
-                            Text(entry.model.id, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace,
-                                color = secondary)
-                            entry.model.inputLimit?.let { Text("输入 ${number(it)}", style = limitStyle, color = secondary) }
-                            val outputLimit = entry.model.outputLimit
-                            val totalOutput = entry.model.totalOutput
-                            val output = when {
-                                outputLimit != null && totalOutput != null && totalOutput > outputLimit ->
-                                    "单次输出 ${number(outputLimit)} · 总输出 ${number(totalOutput)}"
-                                else -> (totalOutput ?: outputLimit)?.let { "输出 ${number(it)}" }
-                            }
-                            output?.let { Text(it, style = limitStyle, color = secondary) }
+            if (filtered.isEmpty()) item { EmptyContent(if (entries.isEmpty()) "暂无可用模型" else "没有匹配的模型") }
+            val channels = listOf(CatalogChannel.PLAYGROUND, CatalogChannel.VERTEX, CatalogChannel.ROBIN, CatalogChannel.GEMINI_API)
+            channels.forEach { groupChannel ->
+                val group = filtered.filter { catalogChannelOf(it.model.prefix) == groupChannel }
+                if (group.isEmpty()) return@forEach
+                item(key = "channel-${groupChannel.name}") {
+                    val colors = MaterialTheme.colorScheme
+                    val expanded = when (groupChannel) {
+                        CatalogChannel.PLAYGROUND -> poolExpanded
+                        CatalogChannel.VERTEX -> vertexExpanded
+                        CatalogChannel.ROBIN -> robinExpanded
+                        CatalogChannel.GEMINI_API -> geminiExpanded
+                    }
+                    val toggle = {
+                        when (groupChannel) {
+                            CatalogChannel.PLAYGROUND -> poolExpanded = !poolExpanded
+                            CatalogChannel.VERTEX -> vertexExpanded = !vertexExpanded
+                            CatalogChannel.ROBIN -> robinExpanded = !robinExpanded
+                            CatalogChannel.GEMINI_API -> geminiExpanded = !geminiExpanded
                         }
-                        IconButton(onClick = { copyText(context, "模型 ID", entry.model.id); toast("已复制模型 ID") }) { Icon(BridgeIcons.Copy, "复制模型 ID") }
+                    }
+                    val icon = when (groupChannel) {
+                        CatalogChannel.PLAYGROUND -> Icons.Outlined.Person
+                        CatalogChannel.VERTEX -> BridgeIcons.Vertex
+                        CatalogChannel.ROBIN -> BridgeIcons.Globe
+                        CatalogChannel.GEMINI_API -> BridgeIcons.Key
+                    }
+                    val tint = when (groupChannel) {
+                        CatalogChannel.PLAYGROUND -> colors.primary
+                        CatalogChannel.VERTEX -> colors.tertiary
+                        CatalogChannel.ROBIN -> colors.secondary
+                        CatalogChannel.GEMINI_API -> colors.tertiary
+                    }
+                    val note = when (groupChannel) {
+                        CatalogChannel.PLAYGROUND -> "Google 账号池"
+                        CatalogChannel.VERTEX -> "Express Mode"
+                        CatalogChannel.ROBIN -> "Gemini App OAuth"
+                        CatalogChannel.GEMINI_API -> "AI Studio 免费层"
+                    }
+                    CollapsibleProject(
+                        title = groupChannel.label,
+                        badge = groupChannel.badge,
+                        subtitle = "${group.size} 个模型 · $note",
+                        icon = icon,
+                        tint = tint,
+                        expanded = expanded,
+                        onToggle = toggle,
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(0.dp)) {
+                            group.forEachIndexed { index, entry ->
+                                if (index > 0) HorizontalDivider(Modifier.padding(horizontal = 4.dp), color = colors.outlineVariant)
+                                CatalogModelRow(
+                                    entry = entry,
+                                    onOpen = { nav.open(Page.Model(entry.model.id)) },
+                                    onCopy = {
+                                        copyText(context, "模型 ID", entry.model.id)
+                                        toast("已复制模型 ID")
+                                    },
+                                )
+                            }
+                        }
                     }
                 }
             }
+        }
+    }
+}
+
+private enum class CatalogChannel(val label: String, val badge: String) {
+    PLAYGROUND("Playground", "pg-"),
+    VERTEX("Vertex", "ver-"),
+    ROBIN("Robin 渠道", "rb-"),
+    GEMINI_API("Gemini API 免费 Key", "ai-");
+}
+
+private fun catalogChannelOf(prefix: String): CatalogChannel = when (prefix) {
+    VertexModels.PREFIX -> CatalogChannel.VERTEX
+    RobinModels.PREFIX -> CatalogChannel.ROBIN
+    GeminiApiModels.PREFIX -> CatalogChannel.GEMINI_API
+    else -> CatalogChannel.PLAYGROUND
+}
+
+/** 1,048,576 -> 1.0M，65,536 -> 65.5K，让模型目录每行保持两行紧凑排版。 */
+private fun compactTokenCount(value: Long): String = when {
+    value >= 1_000_000L -> {
+        val tenths = (value + 50_000L) / 100_000L
+        if (tenths % 10L == 0L) "${tenths / 10L}M" else "${tenths / 10L}.${tenths % 10L}M"
+    }
+    value >= 10_000L -> "${(value + 500L) / 1000L}K"
+    value >= 1_000L -> {
+        val tenths = (value + 50L) / 100L
+        if (tenths % 10L == 0L) "${tenths / 10L}K" else "${tenths / 10L}.${tenths % 10L}K"
+    }
+    else -> value.toString()
+}
+
+@Composable
+private fun CatalogModelRow(entry: CatalogEntry, onOpen: () -> Unit, onCopy: () -> Unit) {
+    val secondary = MaterialTheme.colorScheme.onSurfaceVariant
+    val outputLimit = entry.model.outputLimit
+    val totalOutput = entry.model.totalOutput
+    val outputText = when {
+        outputLimit != null && totalOutput != null && totalOutput > outputLimit ->
+            "单次输出 ${compactTokenCount(outputLimit)} / 总输出 ${compactTokenCount(totalOutput)}"
+        else -> (totalOutput ?: outputLimit)?.let { "输出 ${compactTokenCount(it)}" }
+    }
+    val meta = buildList {
+        add(entry.model.id)
+        entry.model.inputLimit?.let { add("输入 ${compactTokenCount(it)}") }
+        outputText?.let { add(it) }
+    }.joinToString(" · ")
+    Row(
+        Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small).clickable(onClickLabel = "查看模型详情", onClick = onOpen)
+            .padding(start = 6.dp, end = 2.dp, top = 5.dp, bottom = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(0.dp)) {
+            ModelTitle(entry.model.displayName, entry.requiresTier, entry.model.effectiveRequiresPaidPlan, MaterialTheme.typography.bodySmall)
+            Text(meta, style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"), color = secondary,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        Box(
+            Modifier.size(28.dp).clip(CircleShape).clickable(onClickLabel = "复制模型 ID", onClick = onCopy),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(BridgeIcons.Copy, "复制模型 ID", Modifier.size(15.dp), tint = secondary)
         }
     }
 }
@@ -1040,12 +1225,20 @@ private fun ModelTitle(name: String, tier: AccountTier?, requiresPaidPlan: Boole
 }
 
 @Composable
-internal fun ModelDetail(accounts: List<Account>, id: String) {
+internal fun ModelDetail(accounts: List<Account>, id: String, extraModels: List<CatalogModel> = emptyList()) {
     val context = LocalContext.current
     val toast = LocalToast.current
-    val entry = remember(accounts, id) { Catalog.merge(accounts).entries.firstOrNull { it.model.id == id } }
+    val entry = remember(accounts, id, extraModels) {
+        val catalog = Catalog.merge(accounts, extraModels)
+        catalog.entries.firstOrNull { it.model.id == id }
+            ?: catalog.vertexModels.firstOrNull { it.id == id }?.let { CatalogEntry(it, emptySet()) }
+            ?: if (VertexModels.isVertexName(id)) VertexModels.resolve(id)?.model?.let { CatalogEntry(it, emptySet()) } else null
+    }
     if (entry == null) { EmptyContent("模型已不可用"); return }
     val model = entry.model
+    val vertex = model.prefix == VertexModels.PREFIX
+    val robin = model.prefix == RobinModels.PREFIX
+    val geminiApi = model.prefix == GeminiApiModels.PREFIX
     LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
             GatewayCard {
@@ -1064,6 +1257,28 @@ internal fun ModelDetail(accounts: List<Account>, id: String) {
                 model.version?.let { DetailValue("版本", it) }
                 model.description?.trim()?.takeIf { it.isNotEmpty() && !it.equals(model.displayName.trim(), ignoreCase = true) }
                     ?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                if (vertex) {
+                    val base = VertexModels.upstreamModel(model)
+                    val quota = VertexModels.quotaFor(base)
+                    DetailValue("渠道", "Vertex Express（ver- 模型）")
+                    DetailValue("每分钟配额", VertexModels.quotaSummary(base))
+                    DetailValue("配额来源", quota.source)
+                    DetailValue("区域入口", if (VertexModels.isFourSeries(base)) "eu.rep 优先 → us.rep 备用 · 429/超时自动切区" else "global")
+                    DetailValue("Key 调度", "按「Key + 模型 + 区域」每分钟滑动窗口轮询 · 429 自动切 Key 并冷却该通道")
+                    if (base == "gemini-4-argon") DetailValue("提示", VertexModels.ARGON_DEPRECATION_NOTE)
+                }
+                if (robin) {
+                    DetailValue("渠道", "Robin 渠道（rb- 模型）")
+                    DetailValue("调用方式", "Google OAuth 授权账号 · Gemini 移动客户端 gRPC 协议")
+                    DetailValue("参数说明", "仅支持文本对话；temperature / max_tokens、图片与工具调用暂不生效")
+                    DetailValue("账号调度", "按账号订阅档位筛选 · 429/额度耗尽自动冷却并切换下一个账号")
+                }
+                if (geminiApi) {
+                    DetailValue("渠道", "Gemini API 免费 Key（ai- 模型）")
+                    DetailValue("调用方式", "Google AI Studio 免费层 API Key（AIza 开头）· 官方 generativelanguage 接口")
+                    DetailValue("本地限流", "按「Key + 模型」每分钟/每日滑动窗口 · 429 自动切 Key 并冷却")
+                    DetailValue("额度说明", "免费层每日次数按项目计，同一项目多把 Key 共享额度")
+                }
                 if (entry.accountIds.isNotEmpty()) {
                     val usable = accounts.filter { it.id in entry.accountIds && it.available && it.cooldown(model.name) == null }
                     DetailValue("可调度账号", usable.joinToString(" · ") { it.label }.ifEmpty { "暂无" })

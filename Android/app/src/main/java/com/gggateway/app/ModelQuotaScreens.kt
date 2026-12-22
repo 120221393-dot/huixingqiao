@@ -480,7 +480,7 @@ private fun QuotaGaugeColumn(
 }
 
 @Composable
-private fun quotaMinuteClock(): Instant {
+internal fun quotaMinuteClock(): Instant {
     val owner = LocalLifecycleOwner.current
     val time by produceState(Instant.now(), owner) {
         owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -495,7 +495,10 @@ private fun quotaMinuteClock(): Instant {
     return time
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+/**
+ * 「模型额度」视图：两个渠道各自做成可折叠项目卡片（Playground pg- / Vertex Express ver-），
+ * 展开后在项目内直接显示本渠道的模型配额，两个渠道互不混在一起。
+ */
 @Composable
 internal fun ModelQuotaListContent(
     runtime: BridgeRuntime,
@@ -503,6 +506,65 @@ internal fun ModelQuotaListContent(
     accounts: List<Account>,
     catalogAccounts: List<Account>,
     unsupportedAccountIds: Set<String> = emptySet(),
+) {
+    val preferences by runtime.state.state.collectAsStateWithLifecycle()
+    val vertexCount = preferences.vertexKeys.count { it.key.isNotBlank() }
+    val colors = MaterialTheme.colorScheme
+    var poolOpen by rememberSaveable { mutableStateOf(false) }
+    var vertexOpen by rememberSaveable { mutableStateOf(false) }
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        item {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                SectionTitle("模型配额（2 个渠道）")
+                Text("点击展开查看模型余额", style = MaterialTheme.typography.labelSmall, color = colors.outline)
+            }
+        }
+        item {
+            CollapsibleProject(
+                title = "Playground",
+                badge = "pg-",
+                subtitle = "${number(accounts.size)} 个账号 · 每日模型额度剩余次数",
+                icon = Icons.Outlined.Person,
+                tint = colors.primary,
+                expanded = poolOpen,
+                onToggle = { poolOpen = !poolOpen },
+            ) {
+                PoolQuotaListContent(runtime, nav, accounts, catalogAccounts, unsupportedAccountIds, embedded = true)
+            }
+        }
+        item {
+            CollapsibleProject(
+                title = "Vertex Express",
+                badge = "ver-",
+                subtitle = "已配置 $vertexCount 个 Key · 每分钟配额剩余",
+                icon = BridgeIcons.Vertex,
+                tint = colors.tertiary,
+                expanded = vertexOpen,
+                onToggle = { vertexOpen = !vertexOpen },
+            ) {
+                VertexBalanceContent(runtime, nav, embedded = true)
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun PoolQuotaListContent(
+    runtime: BridgeRuntime,
+    nav: BridgeNavigation,
+    accounts: List<Account>,
+    catalogAccounts: List<Account>,
+    unsupportedAccountIds: Set<String> = emptySet(),
+    embedded: Boolean = false,
 ) {
     var period by rememberSaveable { mutableStateOf(QuotaPeriod.CURRENT) }
     var showsUnused by rememberSaveable { mutableStateOf(false) }
@@ -515,13 +577,26 @@ internal fun ModelQuotaListContent(
     val windowStart = if (period.isPrevious) previousStart else currentStart
     val windowEndExclusive = if (period.isPrevious) currentStart else Long.MAX_VALUE
 
-    val records = historyRange(
+    // Playground 额度只看本渠道（账号池）的调用：Vertex / Robin 记录属于 ver- / rb- 渠道，
+    // 若混入会把其他渠道的模型（例如 gemini-4-carbon）与 Key/Robin 账号当成「历史账号」显示出来。
+    val preferences by runtime.state.state.collectAsStateWithLifecycle()
+    val foreignAccountIds = remember(preferences.vertexKeys, preferences.robinAccounts) {
+        buildSet {
+            preferences.vertexKeys.forEach { add(it.id) }
+            preferences.robinAccounts.forEach { add(it.id) }
+        }
+    }
+    val allRecords = historyRange(
         runtime,
         since = windowStart,
         untilExclusive = windowEndExclusive,
     )
-    val usageMap: Map<String, Map<String, ModelCycleUsage>> = remember(records, windowStart, windowEndExclusive) {
+    val records = remember(allRecords) {
+        allRecords.filter { it.channel.isBlank() }
+    }
+    val usageMap: Map<String, Map<String, ModelCycleUsage>> = remember(records, windowStart, windowEndExclusive, foreignAccountIds) {
         ModelQuotaStore.aggregateUsage(records, since = windowStart, untilExclusive = windowEndExclusive)
+            .filterKeys { it !in foreignAccountIds }
     }
     val accountLabels = remember(records, accounts) {
         buildMap {
@@ -594,12 +669,12 @@ internal fun ModelQuotaListContent(
 
     val colors = MaterialTheme.colorScheme
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+    Column(
+        modifier = if (embedded) Modifier.fillMaxWidth()
+        else Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        item {
+        run {
             QuotaScopeControls(
                 poolCount = accounts.size,
                 selectableAccounts = selectableAccounts,
@@ -610,7 +685,7 @@ internal fun ModelQuotaListContent(
             )
         }
 
-        item {
+        run {
             Row(
                 Modifier.padding(horizontal = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -626,7 +701,7 @@ internal fun ModelQuotaListContent(
         }
 
         if (accounts.isEmpty() && usedRows.isEmpty()) {
-            item {
+            run {
                 GatewayCard {
                     Text(
                         "添加 Google 账号后即可查看各模型的每日额度余量。",
@@ -636,7 +711,7 @@ internal fun ModelQuotaListContent(
                 }
             }
         } else {
-            item {
+            run {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(
                         Modifier.fillMaxWidth().padding(end = 24.dp),

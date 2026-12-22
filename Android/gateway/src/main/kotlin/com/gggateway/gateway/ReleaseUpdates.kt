@@ -42,6 +42,9 @@ internal class AppReleaseVersion private constructor(
     }
 }
 
+/** 一次可用的发布更新：版本号 + APK 直链 + 字节大小。 */
+data class ReleaseUpdate(val version: String, val apkUrl: String, val size: Long)
+
 class ReleaseUpdates private constructor(val repository: String, internal val installedVersion: AppReleaseVersion) {
     val installedVersionText: String get() = installedVersion.text
 
@@ -51,7 +54,7 @@ class ReleaseUpdates private constructor(val repository: String, internal val in
 
     fun releaseUrl(version: String): String = "https://github.com/$repository/releases/tag/android-v$version"
 
-    suspend fun latestVersion(): String = withContext(Dispatchers.IO) {
+    suspend fun latestRelease(): ReleaseUpdate = withContext(Dispatchers.IO) {
         val url = "https://api.github.com/repos/$repository/releases".toHttpUrl().newBuilder()
             .addQueryParameter("per_page", "30")
             .build()
@@ -64,7 +67,7 @@ class ReleaseUpdates private constructor(val repository: String, internal val in
         client.newCall(request).await().use { response ->
             if (!response.isSuccessful) throw IOException("GitHub HTTP ${response.code}")
             val body = response.body?.string() ?: throw IOException("Empty GitHub response")
-            newestVersion(body, installedVersion).text
+            newestRelease(body, installedVersion) ?: throw IOException("No newer release with an uploaded APK")
         }
     }
 
@@ -84,18 +87,25 @@ class ReleaseUpdates private constructor(val repository: String, internal val in
             return AppReleaseVersion.parse(installedVersion)?.let { ReleaseUpdates(trimmed, it) }
         }
 
-        internal fun newestVersion(body: String, minimum: AppReleaseVersion): AppReleaseVersion {
+        internal fun newestVersion(body: String, minimum: AppReleaseVersion): AppReleaseVersion =
+            newestRelease(body, minimum)?.let { AppReleaseVersion.parse(it.version) } ?: minimum
+
+        internal fun newestRelease(body: String, minimum: AppReleaseVersion): ReleaseUpdate? {
             val releases = parseJson(body) as? JsonArray ?: throw IOException("Invalid GitHub response")
-            var newest = minimum
+            var newest: ReleaseUpdate? = null
+            var newestVersion = minimum
             for (release in releases) {
                 if (release["draft"].boolean != false || release["prerelease"].boolean != false) continue
                 val tag = release["tag_name"].text?.takeIf { it.startsWith("android-v") } ?: continue
                 val version = AppReleaseVersion.parse(tag.removePrefix("android-v")) ?: continue
-                if (version <= newest) continue
+                if (version <= newestVersion) continue
                 val expected = "GGGateway-Android-v${version.text}.apk"
-                if (release["assets"].items.any {
+                val asset = release["assets"].items.firstOrNull {
                     it["name"].text == expected && it["state"].text == "uploaded" && (it["size"].long ?: 0) > 0
-                }) newest = version
+                } ?: continue
+                val url = asset["browser_download_url"].text ?: continue
+                newestVersion = version
+                newest = ReleaseUpdate(version.text, url, asset["size"].long ?: 0)
             }
             return newest
         }
@@ -126,6 +136,10 @@ interface UpdatePreferenceStore {
     fun setLastCheckMillis(repository: String, millis: Long)
     fun getCachedVersion(repository: String): String?
     fun setCachedVersion(repository: String, version: String)
+    fun getCachedApkUrl(repository: String): String?
+    fun setCachedApkUrl(repository: String, url: String)
+    fun getCachedApkSize(repository: String): Long
+    fun setCachedApkSize(repository: String, size: Long)
     fun getSkippedVersion(repository: String): String?
     fun setSkippedVersion(repository: String, version: String)
     fun clear()
@@ -136,7 +150,7 @@ class ReleaseUpdateCoordinator(
     val repositoryUrl: String? = source?.repositoryUrl,
     private val store: UpdatePreferenceStore,
     private val nowMillis: () -> Long = System::currentTimeMillis,
-    private val fetchLatest: suspend (ReleaseUpdates) -> String = { it.latestVersion() },
+    private val fetchLatest: suspend (ReleaseUpdates) -> ReleaseUpdate? = { it.latestRelease() },
 ) {
     sealed interface Status {
         data object Idle : Status
@@ -145,13 +159,21 @@ class ReleaseUpdateCoordinator(
         data class Available(
             val version: String,
             val url: String,
+            val apkUrl: String = "",
+            val size: Long = 0L,
             val skipped: Boolean,
             val checkFailed: Boolean = false,
         ) : Status
         data object Failed : Status
     }
 
-    data class Prompt(val version: String, val installedVersion: String, val url: String)
+    data class Prompt(
+        val version: String,
+        val installedVersion: String,
+        val url: String,
+        val apkUrl: String = "",
+        val size: Long = 0L,
+    )
 
     companion object {
         private const val CHECK_INTERVAL_MILLIS = 24 * 60 * 60 * 1000L
@@ -162,7 +184,15 @@ class ReleaseUpdateCoordinator(
     private val mutableAutoCheck = MutableStateFlow(store.getAutoCheck(defaultValue = true))
     private val mutablePrompt = MutableStateFlow<Prompt?>(null)
     private val mutableStatus = MutableStateFlow(
-        source?.let { cachedVersion(it)?.let { cached -> statusFor(cached, it) } } ?: Status.Idle
+        source?.let { repo ->
+            cachedVersion(repo)?.let { cached ->
+                statusFor(
+                    ReleaseUpdate(cached.text, store.getCachedApkUrl(repo.repository).orEmpty(), store.getCachedApkSize(repo.repository)),
+                    cached,
+                    repo,
+                )
+            }
+        } ?: Status.Idle
     )
 
     val isEnabled: Boolean get() = source != null
@@ -205,7 +235,12 @@ class ReleaseUpdateCoordinator(
         val current = mutableStatus.value as? Status.Available
         val parsedCurrent = current?.version?.let(AppReleaseVersion::parse)
         if (parsedCurrent != null) {
-            mutableStatus.value = statusFor(parsedCurrent, source, checkFailed = current.checkFailed)
+            mutableStatus.value = statusFor(
+                ReleaseUpdate(parsedCurrent.text, current.apkUrl, current.size),
+                parsedCurrent,
+                source,
+                checkFailed = current.checkFailed,
+            )
         }
     }
 
@@ -235,12 +270,22 @@ class ReleaseUpdateCoordinator(
         mutableStatus.value = Status.Checking
         store.setLastCheckMillis(source.repository, now)
         try {
-            val latestText = fetchLatest(source)
+            val latest = fetchLatest(source)
             if (requestGeneration != generation) return
-            val parsed = AppReleaseVersion.parse(latestText) ?: throw IOException("Invalid release version: $latestText")
+            if (latest == null) {
+                store.setCachedVersion(source.repository, source.installedVersionText)
+                store.setCachedApkUrl(source.repository, "")
+                store.setCachedApkSize(source.repository, 0L)
+                mutableStatus.value = Status.Current
+                mutablePrompt.value = null
+                return
+            }
+            val parsed = AppReleaseVersion.parse(latest.version) ?: throw IOException("Invalid release version: ${latest.version}")
             store.setCachedVersion(source.repository, parsed.text)
-            mutableStatus.value = statusFor(parsed, source)
-            presentIfEligible(parsed, source, manual)
+            store.setCachedApkUrl(source.repository, latest.apkUrl)
+            store.setCachedApkSize(source.repository, latest.size)
+            mutableStatus.value = statusFor(latest, parsed, source)
+            presentIfEligible(latest, parsed, source, manual)
         } catch (error: CancellationException) {
             if (requestGeneration == generation) {
                 mutableStatus.value = previous
@@ -269,6 +314,7 @@ class ReleaseUpdateCoordinator(
     }
 
     private fun statusFor(
+        latest: ReleaseUpdate,
         version: AppReleaseVersion,
         source: ReleaseUpdates,
         checkFailed: Boolean = false,
@@ -277,6 +323,8 @@ class ReleaseUpdateCoordinator(
         return Status.Available(
             version = version.text,
             url = source.releaseUrl(version.text),
+            apkUrl = latest.apkUrl,
+            size = latest.size,
             skipped = isSkipped(version, source),
             checkFailed = checkFailed,
         )
@@ -284,10 +332,12 @@ class ReleaseUpdateCoordinator(
 
     private fun presentCachedIfEligible(source: ReleaseUpdates) {
         val cached = cachedVersion(source) ?: return
-        presentIfEligible(cached, source, manual = false)
+        val apkUrl = store.getCachedApkUrl(source.repository).orEmpty()
+        val size = store.getCachedApkSize(source.repository)
+        presentIfEligible(ReleaseUpdate(cached.text, apkUrl, size), cached, source, manual = false)
     }
 
-    private fun presentIfEligible(version: AppReleaseVersion, source: ReleaseUpdates, manual: Boolean) {
+    private fun presentIfEligible(latest: ReleaseUpdate, version: AppReleaseVersion, source: ReleaseUpdates, manual: Boolean) {
         if (version <= source.installedVersion) {
             mutablePrompt.value = null
             return
@@ -300,6 +350,8 @@ class ReleaseUpdateCoordinator(
             version = version.text,
             installedVersion = source.installedVersionText,
             url = source.releaseUrl(version.text),
+            apkUrl = latest.apkUrl,
+            size = latest.size,
         )
     }
 }

@@ -41,6 +41,9 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.net.InetSocketAddress
+import java.net.Socket
 
 class GatewayService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -51,8 +54,10 @@ class GatewayService : Service() {
     private var notificationUpdates: Job? = null
     private var overlayUpdates: Job? = null
     private var tunnelUpdates: Job? = null
+    private var powerUpdates: Job? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var reconnectDebounce: Job? = null
+    private var healthCheck: Job? = null
     private var lastSeenNetworkId: Long? = null
     private var networkLostSinceLastAvailable: Boolean = false
     private var overlay: FloatingOverlayController? = null
@@ -87,7 +92,14 @@ class GatewayService : Service() {
             if (running == null) stopSelfResult(startId)
             return START_NOT_STICKY
         }
-        val command = intent!!.getLongExtra(COMMAND, -1).takeIf { it >= 0 } ?: runtime.requestService(action == START)
+        // 系统回收后以 START_REDELIVER_INTENT 重新投递原 START 意图；新进程中的旧命令号已失效，
+        // 此时按当前配置重新登记一条启动命令，让网关随服务一起恢复。
+        val supplied = intent!!.getLongExtra(COMMAND, -1).takeIf { it >= 0 }
+        val command = when {
+            action == START && (supplied == null || !runtime.isServiceCommand(supplied)) -> runtime.requestService(true)
+            supplied != null -> supplied
+            else -> runtime.requestService(action == START)
+        }
         if (action == START) {
             try {
                 val message = if (running?.isActive == true && runtime.gateway.phase.value == GatewayPhase.RUNNING) {
@@ -108,7 +120,7 @@ class GatewayService : Service() {
             runtime.serviceOwner = owner
             if (action == START) start(command) else shutDown(command)
         }
-        return START_NOT_STICKY
+        return if (action == START) START_REDELIVER_INTENT else START_NOT_STICKY
     }
 
     private fun start(command: Long) {
@@ -120,7 +132,8 @@ class GatewayService : Service() {
             try {
                 previous?.join()
                 stopping?.join()
-                runtime.awaitInitialization()
+                val initialized = withTimeoutOrNull(INITIALIZATION_TIMEOUT_MS) { runtime.awaitInitialization() }
+                if (initialized == null) error("应用初始化超时（WebView 检测未完成），请重试")
                 runtime.serviceOperations.withLock {
                     if (!owns(command)) return@launch
                     closeGateway()
@@ -132,7 +145,11 @@ class GatewayService : Service() {
                         runtime.serviceOperations.withLock {
                             if (!owns(command)) return@withLock
                             if (runtime.gateway.phase.value != GatewayPhase.STOPPED) runtime.gateway.stop()
-                            runtime.gateway.start()
+                            val started = withTimeoutOrNull(START_TIMEOUT_MS) { runtime.gateway.start() }
+                            if (started == null) {
+                                runtime.gateway.stop()
+                                error("本地服务启动超时，请重试")
+                            }
                             if (owns(command)) runtime.transitioning.value = false
                         }
                     }
@@ -163,7 +180,18 @@ class GatewayService : Service() {
             }
         }
         tunnelUpdates?.cancel()
+        // 运行期间持续持有唤醒锁/WLAN 锁（可在「设置 → 后台运行」关闭），避免锁屏空闲时被休眠断联。
+        powerUpdates?.cancel()
+        powerUpdates = scope.launch {
+            combine(
+                runtime.gateway.phase,
+                runtime.state.state.map { it.config.keepAwake }.distinctUntilChanged(),
+            ) { phase, keepAwake -> phase != GatewayPhase.STOPPED && keepAwake }
+                .distinctUntilChanged()
+                .collect { runtime.power.setServiceActive(it) }
+        }
         watchNetworkChanges(true)
+        startHealthCheck(command)
         tunnelUpdates = scope.launch {
             combine(
                 runtime.gateway.phase,
@@ -234,6 +262,11 @@ class GatewayService : Service() {
         notificationUpdates?.cancel()
         overlayUpdates?.cancel()
         tunnelUpdates?.cancel()
+        powerUpdates?.cancel()
+        powerUpdates = null
+        healthCheck?.cancel()
+        healthCheck = null
+        runtime.power.setServiceActive(false)
         watchNetworkChanges(false)
         watchOverlayPermission(false)
         overlay?.hide()
@@ -256,6 +289,10 @@ class GatewayService : Service() {
         val stopping = cleanup
         val command = receivedCommand
         scope.cancel()
+        powerUpdates = null
+        healthCheck?.cancel()
+        healthCheck = null
+        runtime.power.setServiceActive(false)
         watchNetworkChanges(false)
         watchOverlayPermission(false)
         overlay?.hide()
@@ -360,6 +397,52 @@ class GatewayService : Service() {
         }
     }
 
+    /**
+     * 本地网关监听自愈看门狗：周期性探测回环端口是否仍可连接。
+     * 服务在运行时，Ktor 监听可能因异常退出或 accept 卡死，而 phase 仍停留在 RUNNING，
+     * 导致客户端「时不时连不上」。连续多次探测失败就自动重启本地监听，无需人工干预。
+     */
+    private fun startHealthCheck(command: Long) {
+        healthCheck?.cancel()
+        healthCheck = scope.launch {
+            var consecutiveFailures = 0
+            while (true) {
+                delay(HEALTH_CHECK_INTERVAL_MS)
+                if (!owns(command)) return@launch
+                val port = runtime.gateway.boundPort ?: continue
+                if (runtime.gateway.phase.value != GatewayPhase.RUNNING) {
+                    consecutiveFailures = 0
+                    continue
+                }
+                val reachable = withContext(Dispatchers.IO) { probeLoopback(port) }
+                if (reachable) {
+                    consecutiveFailures = 0
+                    continue
+                }
+                consecutiveFailures++
+                if (consecutiveFailures < HEALTH_CHECK_FAILURE_THRESHOLD) continue
+                runtime.logs.log("HTTP", "本地端口 $port 连续无响应，正在自动重启本地服务…", LogLevel.WARN)
+                runtime.serviceOperations.withLock {
+                    if (!owns(command)) return@withLock
+                    runCatching { runtime.gateway.stop() }
+                    val started = withTimeoutOrNull(START_TIMEOUT_MS) { runtime.gateway.start() }
+                    if (started == null) {
+                        runCatching { runtime.gateway.stop() }
+                        runtime.logs.log("HTTP", "本地服务自动重启超时", LogLevel.ERROR)
+                    }
+                }
+                consecutiveFailures = 0
+            }
+        }
+    }
+
+    private fun probeLoopback(port: Int): Boolean = runCatching {
+        Socket().use { socket ->
+            socket.connect(InetSocketAddress("127.0.0.1", port), PROBE_TIMEOUT_MS.toInt())
+            true
+        }
+    }.getOrDefault(false)
+
     private suspend fun closeGateway() = withContext(NonCancellable) {
         coroutineScope {
             val stopTunnel = launch { runCatching { runtime.tunnel.stop() } }
@@ -391,5 +474,10 @@ class GatewayService : Service() {
         const val COMMAND = "service-command"
         private const val CHANNEL = "local-gateway"
         private const val NOTIFICATION_ID = 18080
+        private const val INITIALIZATION_TIMEOUT_MS = 12_000L
+        private const val START_TIMEOUT_MS = 25_000L
+        private const val HEALTH_CHECK_INTERVAL_MS = 30_000L
+        private const val HEALTH_CHECK_FAILURE_THRESHOLD = 2
+        private const val PROBE_TIMEOUT_MS = 2_000L
     }
 }

@@ -11,6 +11,9 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 
 class ReleaseUpdatesTest {
+    private fun release(version: String) =
+        ReleaseUpdate(version, "https://dl.example/GGGateway-Android-v$version.apk", 3L)
+
     @Test fun selectsHighestPublishedAndroidVersionWithAnUploadedApk() {
         val body = """
             [
@@ -19,12 +22,16 @@ class ReleaseUpdatesTest {
               {"tag_name":"android-v0.13.0","draft":true,"prerelease":false,"assets":[{"name":"GGGateway-Android-v0.13.0.apk","state":"uploaded","size":3}]},
               {"tag_name":"android-v0.14.0","draft":false,"prerelease":true,"assets":[{"name":"GGGateway-Android-v0.14.0.apk","state":"uploaded","size":3}]},
               {"tag_name":"android-v0.11.0","draft":false,"prerelease":false,"assets":[{"name":"GGGateway-Android-v0.11.0.apk","state":"starter","size":0}]},
-              {"tag_name":"android-v0.10.0","draft":false,"prerelease":false,"assets":[{"name":"GGGateway-Android-v0.10.0.apk","state":"uploaded","size":3}]},
+              {"tag_name":"android-v0.10.0","draft":false,"prerelease":false,"assets":[{"name":"GGGateway-Android-v0.10.0.apk","state":"uploaded","size":3,"browser_download_url":"https://dl.example/GGGateway-Android-v0.10.0.apk"}]},
               {"tag_name":"android-v0.9.9","draft":false,"prerelease":false,"assets":[{"name":"GGGateway-Android-v0.9.9.apk","state":"uploaded","size":3}]}
             ]
         """.trimIndent()
         val installed = assertNotNull(AppReleaseVersion.parse("0.9.0"))
         assertEquals("0.10.0", ReleaseUpdates.newestVersion(body, installed).text)
+        val newest = assertNotNull(ReleaseUpdates.newestRelease(body, installed))
+        assertEquals("0.10.0", newest.version)
+        assertEquals("https://dl.example/GGGateway-Android-v0.10.0.apk", newest.apkUrl)
+        assertEquals(3L, newest.size)
         assertNull(ReleaseUpdates.create("example/GGGateway", "0.9.0-dev"))
         assertEquals("https://github.com/example/GGGateway", ReleaseUpdates.repositoryUrl("example/GGGateway"))
     }
@@ -39,7 +46,7 @@ class ReleaseUpdatesTest {
             source = source,
             store = store,
             nowMillis = { clock },
-            fetchLatest = { remoteVersion },
+            fetchLatest = { release(remoteVersion) },
         )
 
         coordinator.check()
@@ -73,7 +80,7 @@ class ReleaseUpdatesTest {
             nowMillis = { clock },
             fetchLatest = {
                 assertFailsWith<IllegalStateException> { throw IllegalStateException("Unexpected network call") }
-                remoteVersion
+                release(remoteVersion)
             },
         )
         restarted.check()
@@ -90,7 +97,7 @@ class ReleaseUpdatesTest {
             source = source,
             store = store,
             nowMillis = { clock },
-            fetchLatest = { remoteVersion },
+            fetchLatest = { release(remoteVersion) },
         )
 
         coordinator.check()
@@ -102,6 +109,8 @@ class ReleaseUpdatesTest {
             ReleaseUpdateCoordinator.Status.Available(
                 version = "0.2.0",
                 url = "https://github.com/example/GGGateway/releases/tag/android-v0.2.0",
+                apkUrl = release("0.2.0").apkUrl,
+                size = release("0.2.0").size,
                 skipped = true,
             ),
             coordinator.status.value,
@@ -113,7 +122,7 @@ class ReleaseUpdatesTest {
             source = source,
             store = store,
             nowMillis = { clock },
-            fetchLatest = { remoteVersion },
+            fetchLatest = { release(remoteVersion) },
         )
         restarted.check()
         assertNull(restarted.activePrompt.value)
@@ -142,7 +151,7 @@ class ReleaseUpdatesTest {
             nowMillis = { 10_000_000L },
             fetchLatest = {
                 if (shouldFail) throw java.io.IOException("network error")
-                "0.2.0"
+                release("0.2.0")
             },
         )
 
@@ -154,6 +163,8 @@ class ReleaseUpdatesTest {
             ReleaseUpdateCoordinator.Status.Available(
                 version = "0.2.0",
                 url = "https://github.com/example/GGGateway/releases/tag/android-v0.2.0",
+                apkUrl = release("0.2.0").apkUrl,
+                size = release("0.2.0").size,
                 skipped = false,
                 checkFailed = true,
             ),
@@ -161,7 +172,7 @@ class ReleaseUpdatesTest {
         )
 
         // Resetting while a check is suspended must discard the stale result.
-        val gate = CompletableDeferred<String>()
+        val gate = CompletableDeferred<ReleaseUpdate?>()
         val racing = ReleaseUpdateCoordinator(
             source = source,
             store = store,
@@ -176,7 +187,7 @@ class ReleaseUpdatesTest {
         racing.resetPreferences()
         assertEquals(ReleaseUpdateCoordinator.Status.Idle, racing.status.value)
 
-        gate.complete("0.2.0")
+        gate.complete(release("0.2.0"))
         job.join()
         assertEquals(ReleaseUpdateCoordinator.Status.Idle, racing.status.value)
         assertNull(racing.activePrompt.value)
@@ -187,6 +198,8 @@ class ReleaseUpdatesTest {
         private var autoCheck: Boolean? = null
         private val checkTimes = mutableMapOf<String, Long>()
         private val cachedVersions = mutableMapOf<String, String>()
+        private val cachedApkUrls = mutableMapOf<String, String>()
+        private val cachedApkSizes = mutableMapOf<String, Long>()
         private val skippedVersions = mutableMapOf<String, String>()
 
         override fun getAutoCheck(defaultValue: Boolean): Boolean = autoCheck ?: defaultValue
@@ -195,12 +208,18 @@ class ReleaseUpdatesTest {
         override fun setLastCheckMillis(repository: String, millis: Long) { checkTimes[repository] = millis }
         override fun getCachedVersion(repository: String): String? = cachedVersions[repository]
         override fun setCachedVersion(repository: String, version: String) { cachedVersions[repository] = version }
+        override fun getCachedApkUrl(repository: String): String? = cachedApkUrls[repository]
+        override fun setCachedApkUrl(repository: String, url: String) { cachedApkUrls[repository] = url }
+        override fun getCachedApkSize(repository: String): Long = cachedApkSizes[repository] ?: 0L
+        override fun setCachedApkSize(repository: String, size: Long) { cachedApkSizes[repository] = size }
         override fun getSkippedVersion(repository: String): String? = skippedVersions[repository]
         override fun setSkippedVersion(repository: String, version: String) { skippedVersions[repository] = version }
         override fun clear() {
             autoCheck = null
             checkTimes.clear()
             cachedVersions.clear()
+            cachedApkUrls.clear()
+            cachedApkSizes.clear()
             skippedVersions.clear()
         }
     }

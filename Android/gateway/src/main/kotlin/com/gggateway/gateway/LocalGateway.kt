@@ -26,10 +26,12 @@ import io.ktor.utils.io.readAvailable
 import io.ktor.utils.io.writeStringUtf8
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
@@ -47,6 +49,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -80,9 +83,21 @@ class LocalGateway(
     private val elapsedTime: () -> Long = { System.nanoTime() / 1_000_000L },
     private val sseKeepaliveIntervalMs: Long = 25_000L,
     private val ssePreHeaderKeepaliveMs: Long = 100_000L,
+    /** Local/LAN SSE: commit 200 + keepalive comments after this wait if upstream has not produced a first event yet. */
+    private val localPreHeaderKeepaliveMs: Long = 1_500L,
+    /** Interval between pre-first-token keepalive comments while waiting for slow upstreams. */
+    private val preTokenKeepaliveMs: Long = 2_000L,
+    /** Vertex Express channel (`ver-` models). Runs inside this same service/port as the account pool. */
+    private val vertex: VertexClient? = null,
+    /** Robin channel (`rb-` models): Google OAuth accounts on the Gemini mobile app backend. */
+    private val robin: RobinClient? = null,
+    /** Gemini API free-tier channel (`ai-` models): pasted `AIza.` keys on the public Gemini API endpoint. */
+    private val geminiApi: GeminiApiClient? = null,
 ) {
     private val lifecycle = Mutex()
     private val listeners = mutableListOf<EmbeddedServer<GatewayCioEngine, CIOApplicationEngine.Configuration>>()
+    private val preloadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var preloadJob: Job? = null
     private val status = MutableStateFlow(GatewayPhase.STOPPED)
     private val startedAt = MutableStateFlow<Long?>(null)
     private val requests = mutableSetOf<Job>()
@@ -97,6 +112,8 @@ class LocalGateway(
 
     companion object {
         const val TUNNEL_ORIGIN_HEADER = "X-GG-Tunnel-Origin"
+        /** 启动时最多等待模型目录刷新多久；超时后先进入 RUNNING，刷新在后台继续。 */
+        private const val INITIAL_REFRESH_WAIT_MS = 6_000L
     }
 
     suspend fun start() {
@@ -124,25 +141,39 @@ class LocalGateway(
                 } else {
                     logs.log("HTTP", "本地服务已启动：${config.baseUrl}")
                 }
+                preloadJob?.cancel()
+                preloadJob = preloadScope.launch {
+                    try {
+                        upstream.refreshAll()
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        logs.log("Upstream", "启动时刷新模型目录失败：${error.message ?: error.javaClass.simpleName}", LogLevel.WARN)
+                    }
+                }
                 id
             } catch (error: Exception) {
                 withContext(NonCancellable) { stopLocked() }
                 throw error
             }
         }
-        try {
-            upstream.refreshAll()
-            lifecycle.withLock {
-                if (session == generation && status.value == GatewayPhase.STARTING) {
-                    startedAt.value = elapsedTime()
-                    status.value = GatewayPhase.RUNNING
-                }
+        // 不无限等待上游刷新（网络不通/经代理时单次请求可能挂很久）。
+        // 已保存模型目录时立即进入 RUNNING（刷新在后台继续），避免每次重启动都有数秒窗口返回 503「正在启动」；
+        // 尚无保存目录时先等最多 6 秒，仍未完成就进入 RUNNING，刷新任务在后台继续。
+        val hasSavedCatalog = !upstream.catalog().usesDefaults
+        if (hasSavedCatalog) {
+            logs.log("HTTP", "沿用已保存的模型目录，本地服务立即就绪，模型目录在后台刷新", LogLevel.DEBUG)
+        } else {
+            val finished = withTimeoutOrNull(INITIAL_REFRESH_WAIT_MS) { preloadJob?.join() }
+            if (finished == null) {
+                logs.log("HTTP", "模型目录刷新较慢，本地服务已先启动，稍后在后台继续加载", LogLevel.WARN)
             }
-        } catch (error: Exception) {
-            withContext(NonCancellable) {
-                lifecycle.withLock { if (session == generation) stopLocked() }
+        }
+        lifecycle.withLock {
+            if (session == generation && status.value == GatewayPhase.STARTING) {
+                startedAt.value = elapsedTime()
+                status.value = GatewayPhase.RUNNING
             }
-            throw error
         }
     }
 
@@ -151,6 +182,8 @@ class LocalGateway(
     private suspend fun stopLocked() = withContext(NonCancellable) {
         val active = status.value != GatewayPhase.STOPPED
         generation++
+        preloadJob?.cancel()
+        preloadJob = null
         status.value = GatewayPhase.STOPPED
         startedAt.value = null
         boundPort = null
@@ -246,7 +279,9 @@ class LocalGateway(
                 throw GatewayFailure(401, "Invalid API key")
             }
             if (status.value != GatewayPhase.RUNNING) throw GatewayFailure(503, "本地服务正在启动，正在加载模型目录。")
-            val catalog = upstream.catalog()
+            // All channels are listed by the same /v1/models and /v1beta/models endpoints.
+            val extraModels = vertex?.models().orEmpty() + robin?.models().orEmpty() + geminiApi?.models().orEmpty()
+            val catalog = upstream.catalog().let { if (extraModels.isEmpty()) it else it.copy(vertexModels = extraModels) }
             if (method == HttpMethod.Get && path.trimEnd('/') in setOf("/v1/models", "/v1beta/models")) {
                 val payload = try { catalog.list(protocol, query) } catch (error: IllegalArgumentException) { throw GatewayFailure(400, error.message.orEmpty()) }
                 call.json(payload)
@@ -279,6 +314,31 @@ class LocalGateway(
         }
     }
 
+    /**
+     * Channel dispatch by model-id prefix: `ver-*` goes to Vertex Express, `rb-*` to the Robin
+     * channel, `ai-*` to the Gemini API free-tier channel, everything else resolves through the
+     * account-pool catalog exactly as before.
+     */
+    private fun resolveModel(name: String, catalog: Catalog): ModelSpec {
+        if (VertexModels.isVertexName(name)) {
+            val client = vertex ?: throw GatewayFailure(503, "Vertex Express 渠道未启用。")
+            return VertexModels.resolve(name) ?: throw GatewayFailure(404, "Unknown model: ${diagnosticField(name, 256)}")
+        }
+        if (RobinModels.isRobinName(name)) {
+            val client = robin ?: throw GatewayFailure(503, "Robin 渠道未启用。")
+            return client.resolve(name) ?: throw GatewayFailure(404, "Unknown Robin model: ${diagnosticField(name, 256)}")
+        }
+        if (GeminiApiModels.isName(name)) {
+            val client = geminiApi ?: throw GatewayFailure(503, "Gemini API 免费 Key 渠道未启用。")
+            return GeminiApiModels.resolve(name) ?: throw GatewayFailure(404, "Unknown Gemini API model: ${diagnosticField(name, 256)}")
+        }
+        return catalog.resolve(name) ?: throw GatewayFailure(404, "Unknown model: ${diagnosticField(name, 256)}")
+    }
+
+    private fun isVertexModel(spec: ModelSpec): Boolean = spec.model.prefix == VertexModels.PREFIX
+    private fun isRobinModel(spec: ModelSpec): Boolean = spec.model.prefix == RobinModels.PREFIX
+    private fun isGeminiApiModel(spec: ModelSpec): Boolean = spec.model.prefix == GeminiApiModels.PREFIX
+
     private fun target(path: String): MatchResult? = GatewayRoutePath.parseGeminiAction(path)
 
     private suspend fun invoke(call: ApplicationCall, protocol: ApiProtocol, path: String, safePath: String,
@@ -296,7 +356,7 @@ class LocalGateway(
         val trace = InvocationTrace(invocations, InvocationRecord(path = safePath, protocol = protocol,
             model = diagnosticField(target?.groupValues?.get(1).orEmpty(), 256),
             delivery = (requestedDelivery ?: if (acceptsSse) Delivery.SSE else Delivery.ONE).label,
-            status = InvocationStatus.ACTIVE))
+            status = InvocationStatus.ACTIVE, livePhase = "waiting"))
         val capturesOn = state.snapshot.config.saveCaptures
         var capture: RequestCapture? = null
         var response: ResponseConversion? = null
@@ -304,6 +364,7 @@ class LocalGateway(
         var end = InvocationStatus.SUCCESS
         var errorMessage: String? = null
         var clientResponse: String? = null
+        var vertexSpec: ModelSpec? = null
         fun interrupted() {
             val stopped = id != generation || status.value == GatewayPhase.STOPPED
             code = if (stopped) 503 else 499
@@ -327,15 +388,26 @@ class LocalGateway(
                 val delivery = requestedDelivery ?: if (request["stream"].boolean == true) Delivery.SSE else Delivery.ONE
                 val safeName = diagnosticField(name, 256)
                 trace.update { it.copy(model = safeName, delivery = delivery.label) }
-                val spec = catalog.resolve(name) ?: throw GatewayFailure(404, "Unknown model: $safeName")
+                val spec = resolveModel(name, catalog)
+                val vSpec = if (isVertexModel(spec)) spec else null
+                val rSpec = if (isRobinModel(spec)) spec else null
+                val aiSpec = if (isGeminiApiModel(spec)) spec else null
+                vertexSpec = vSpec
                 val body = RequestConversion.gemini(protocol, request, spec, signatures)
                 val search = body["tools"].items.any { it["googleSearch"].present != null }
-                val wire = WireEncoder.encode(body, spec.model.name)
+                // The WAA wire format is only needed for the account-pool channel.
+                val wire = if (vSpec == null && rSpec == null && aiSpec == null) WireEncoder.encode(body, VertexModels.upstreamModel(spec.model)) else JsonArray(emptyList())
                 val thinkingConfig = body["generationConfig"]["thinkingConfig"]
                 val thinkingLevel = thinkingConfig["thinkingLevel"].text
                 val thinkingDisabled = thinkingLevel == null && thinkingConfig["thinkingBudget"].integer == 0
-                val safeUpstreamModel = diagnosticField(spec.model.name, 256)
+                val safeUpstreamModel = diagnosticField(when {
+                    vSpec != null -> VertexModels.displayId(VertexModels.upstreamModel(spec.model))
+                    rSpec != null -> RobinModels.PREFIX + spec.model.name
+                    aiSpec != null -> GeminiApiModels.displayId(GeminiApiModels.upstreamModel(spec.model))
+                    else -> spec.model.name
+                }, 256)
                 trace.update { it.copy(upstreamModel = safeUpstreamModel, thinking = thinkingLevel,
+                    channel = when { vSpec != null -> VertexModels.CHANNEL; rSpec != null -> RobinModels.CHANNEL; aiSpec != null -> GeminiApiModels.CHANNEL; else -> "" },
                     imageInput = body["contents"].items.any { content -> content["parts"].items.any { part ->
                         val mime = part["inlineData"]["mimeType"].text ?: part["fileData"]["mimeType"].text
                         mime?.startsWith("image/") == true
@@ -356,9 +428,21 @@ class LocalGateway(
                 }
                 armDisconnect()
                 currentCoroutineContext().ensureActive()
+                // One producer abstraction for every channel: account pool (WAA wire), Vertex Express or Robin (gRPC).
+                val produce: suspend (suspend (GenerationChunk) -> Unit) -> Unit = { emitChunk ->
+                    if (vSpec != null && vertex != null) {
+                        vertex.generate(spec, body, trace, emitChunk)
+                    } else if (rSpec != null && robin != null) {
+                        robin.generate(spec, body, trace, emitChunk)
+                    } else if (aiSpec != null && geminiApi != null) {
+                        geminiApi.generate(spec, body, trace, emitChunk)
+                    } else {
+                        upstream.generate(spec, wire, catalog, trace, capture, emitChunk)
+                    }
+                }
                 streamPower.acquire().use {
                     if (delivery == Delivery.ONE) {
-                        upstream.generate(spec, wire, catalog, trace, capture) { conversion.accept(it) {} }
+                        produce { conversion.accept(it) {} }
                         ensureLive(id)
                         val payload = conversion.clientResponse() ?: throw GatewayFailure(502, "上游响应为空。")
                         if (capturesOn) clientResponse = capturedJson(payload)
@@ -369,7 +453,7 @@ class LocalGateway(
                         ensureLive(id)
                         conversion.commitSignatures()
                     } else {
-                        val streaming = streamGeneration(call, id, protocol, delivery, spec, wire, catalog, trace, capture, conversion,
+                        val streaming = streamGeneration(call, id, protocol, delivery, spec, trace, capture, conversion, produce,
                             armDisconnect = ::armDisconnect, disarmDisconnect = ::disarmDisconnect)
                         code = streaming.first
                         errorMessage = streaming.second
@@ -415,6 +499,13 @@ class LocalGateway(
                         clientRawResponse = clientResponse ?: captured.clientRaw.text(), clientChunks = captured.clientChunks,
                         clientMergedResponse = clientResponse ?: capturedJson(response?.clientResponse())), captured.wireBodies)
                 }.onFailure { logs.log("Capture", "请求与响应数据保存失败（${it.javaClass.simpleName}）", LogLevel.WARN) }.getOrNull() else null
+                val vs = vertexSpec
+                if (vs != null) {
+                    val record = trace.record
+                    val estimate = VertexCost.estimate(VertexModels.upstreamModel(vs.model), record.inputTokens ?: 0L, record.cacheTokens,
+                        (record.outputTokens ?: 0L) + record.thinkingTokens)
+                    if (estimate != null) trace.update { it.copy(estimatedUsd = estimate) }
+                }
                 trace.finish(end, code, errorMessage, captureId, response?.groundingSources ?: 0)
                 if (end != InvocationStatus.SUCCESS) logs.log("Request", "[${trace.record.id.take(6)}] HTTP $code $errorMessage", LogLevel.WARN)
             }
@@ -422,8 +513,9 @@ class LocalGateway(
     }
 
     private suspend fun streamGeneration(
-        call: ApplicationCall, id: Long, protocol: ApiProtocol, delivery: Delivery, spec: ModelSpec, wire: JsonArray, catalog: Catalog,
+        call: ApplicationCall, id: Long, protocol: ApiProtocol, delivery: Delivery, spec: ModelSpec,
         trace: InvocationTrace, capture: RequestCapture?, conversion: ResponseConversion,
+        produce: suspend (suspend (GenerationChunk) -> Unit) -> Unit,
         armDisconnect: () -> Unit, disarmDisconnect: () -> Unit,
     ): Pair<Int, String?> {
         var failure: GatewayFailure? = null
@@ -435,7 +527,7 @@ class LocalGateway(
                 val producer = launch {
                     suspend fun emit(event: OutputEvent) { messages.send(Message(event = event)) }
                     try {
-                        upstream.generate(spec, wire, catalog, trace, capture) { conversion.accept(it, ::emit) }
+                        produce { conversion.accept(it, ::emit) }
                     } catch (error: CancellationException) {
                         throw error
                     } catch (error: Exception) {
@@ -447,10 +539,15 @@ class LocalGateway(
                 try {
                     val config = state.snapshot.config
                     val fromTunnel = isFromLocalTunnel(call)
-                    val preHeaderKeepaliveMs =
-                        if (delivery == Delivery.SSE && fromTunnel && config.tunnelPreHeaderKeepalive && ssePreHeaderKeepaliveMs > 0L) {
-                            ssePreHeaderKeepaliveMs
-                        } else 0L
+                    val preHeaderKeepaliveMs = when {
+                        delivery != Delivery.SSE -> 0L
+                        fromTunnel -> if (config.tunnelPreHeaderKeepalive && ssePreHeaderKeepaliveMs > 0L) ssePreHeaderKeepaliveMs else 0L
+                        // Long prompts/thinking can take 10s+ before the first upstream event. Without early
+                        // headers local clients (e.g. SillyTavern/TauriTavern) only see a hanging connection
+                        // and report "cannot connect to API". Gate on the existing SSE keepalive switch.
+                        config.sseKeepalive && localPreHeaderKeepaliveMs > 0L -> localPreHeaderKeepaliveMs
+                        else -> 0L
+                    }
 
                     // Wait up to preHeaderKeepaliveMs before committing 200 (tunnel SSE only) so normal upstream errors keep their real HTTP status code.
                     var committedEarly = false
@@ -522,10 +619,14 @@ class LocalGateway(
                                 while (true) {
                                     // Pre-header keepalive pulses ONLY until the first real event arrives (`!any`);
                                     // once real output starts, mid-stream heartbeats are governed strictly by `config.sseKeepalive`.
+                                    val waitingFirstEvent = committedEarly && !any
                                     val waitKeepaliveMs =
                                         if (delivery == Delivery.SSE && sseKeepaliveIntervalMs > 0L &&
-                                            (config.sseKeepalive || (committedEarly && !any))
-                                        ) sseKeepaliveIntervalMs else 0L
+                                            (config.sseKeepalive || waitingFirstEvent)
+                                        ) {
+                                            if (waitingFirstEvent) minOf(sseKeepaliveIntervalMs, preTokenKeepaliveMs)
+                                            else sseKeepaliveIntervalMs
+                                        } else 0L
                                     val received = if (waitKeepaliveMs > 0L) {
                                         select<kotlinx.coroutines.channels.ChannelResult<Message>?> {
                                             messages.onReceiveCatching { it }

@@ -118,7 +118,7 @@ internal class FloatingOverlayController(
             y = resolvedY(screenH)
         }
         val view = OverlayOrbView(context).apply {
-            contentDescription = "GG Gateway 悬浮球"
+            contentDescription = "汇星桥 悬浮球"
             applyVisualState(state, dark)
             setDockProgress(0f, side == EdgeSide.LEFT)
         }

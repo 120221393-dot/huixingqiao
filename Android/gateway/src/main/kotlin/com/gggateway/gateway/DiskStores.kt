@@ -170,6 +170,20 @@ data class InvocationRecord(
     val events: List<InvocationEvent> = emptyList(),
     val clientFinishReason: String? = null,
     val errorStatus: String? = null,
+    /** Empty for the account-pool channel, "vertex" for Vertex Express (`ver-` models). */
+    val channel: String = "",
+    /** Reference list-price estimate in USD for Vertex Express records (not a bill). */
+    val estimatedUsd: Double? = null,
+    /** Live stage while ACTIVE: "waiting" | "thinking" | "tool" | "answering"; cleared once finished. */
+    val livePhase: String = "",
+    /** Latest tail (max 1600 chars) of the model's thinking stream, kept as a preview after finishing. */
+    val thoughtPreview: String = "",
+    /** Latest tail (max 800 chars) of the visible answer stream, kept as a preview after finishing. */
+    val answerPreview: String = "",
+    /** Total characters of thinking text received so far (not tokens). */
+    val thoughtChars: Long = 0,
+    /** Total characters of visible answer text received so far (not tokens). */
+    val answerChars: Long = 0,
 ) {
     val inputTotal: Long? get() = inputTokens?.let { Usage.count(it, toolInputTokens) }
     val outputTotal: Long? get() = outputTokens?.let { Usage.count(it, thinkingTokens) }

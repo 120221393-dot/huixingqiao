@@ -103,6 +103,7 @@ import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.gggateway.gateway.Account
+import com.gggateway.gateway.AccountTier
 import com.gggateway.gateway.DiagnosticRedaction
 import com.gggateway.gateway.Cooldown
 import com.gggateway.gateway.GatewayPhase
@@ -110,6 +111,8 @@ import com.gggateway.gateway.GatewayPreferences
 import com.gggateway.gateway.InvocationCounts
 import com.gggateway.gateway.QuotaDay
 import com.gggateway.gateway.RoutingStrategy
+import com.gggateway.gateway.VertexModels
+import com.gggateway.gateway.GeminiApiModels
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -119,9 +122,10 @@ import kotlin.math.abs
 
 @Composable
 internal fun AccountToolbar(nav: BridgeNavigation, count: Int) {
-    if (nav.accountSegment == AccountSegment.MODELS && !nav.sorting) {
-        TextButton(onClick = { nav.open(Page.QuotaSettings) }) { Text("配额上限") }
-    } else if (nav.sorting) {
+    if (nav.accountSegment == AccountSegment.MODELS) {
+        return
+    }
+    if (nav.sorting) {
         TextButton(onClick = { nav.sorting = false }) { Text("完成") }
     } else {
         if (count > 1) TextButton(onClick = { nav.sorting = true }) { Text("排序") }
@@ -129,9 +133,6 @@ internal fun AccountToolbar(nav: BridgeNavigation, count: Int) {
             Icon(if (nav.showEmail) BridgeIcons.Visible else BridgeIcons.Hidden,
                 if (nav.showEmail) "隐藏所有邮箱" else "显示所有邮箱",
                 tint = MaterialTheme.colorScheme.primary)
-        }
-        IconButton(onClick = { nav.open(Page.Add) }) {
-            Icon(Icons.Outlined.Add, "添加账号", tint = MaterialTheme.colorScheme.primary)
         }
     }
 }
@@ -146,17 +147,10 @@ internal fun AccountsScreen(
     runtime: BridgeRuntime, nav: BridgeNavigation, phase: GatewayPhase, preferences: GatewayPreferences,
     unsupportedAccountIds: Set<String>, catalogAccounts: List<Account>,
 ) {
-    val scope = rememberCoroutineScope()
     val accounts = preferences.accounts
-    val quota = quotaTime()
-    val today = history(runtime, QuotaDay.start(quota).toEpochMilli())
-    val byAccount = remember(today) { today.groupBy { it.accountId }.mapValues { InvocationCounts.calculate(it.value) } }
-    val pageStates by runtime.signers.pageStatuses.collectAsStateWithLifecycle()
-    val refreshing by runtime.refreshing.collectAsStateWithLifecycle()
-    val webView by runtime.signers.webViewSupport.collectAsStateWithLifecycle()
-    val running = phase == GatewayPhase.RUNNING
-    val signerStatuses = if (running) pageStates else emptyMap()
     if (nav.sorting) {
+        val pageStates by runtime.signers.pageStatuses.collectAsStateWithLifecycle()
+        val signerStatuses = if (phase == GatewayPhase.RUNNING) pageStates else emptyMap()
         AccountOrder(runtime, accounts, unsupportedAccountIds, signerStatuses)
         return
     }
@@ -185,100 +179,87 @@ internal fun AccountsScreen(
             return@Column
         }
         val deadlines = remember(accounts) { accounts.flatMap { account -> account.cooldowns.values.map { it.until } } }
-        LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        var poolOpen by rememberSaveable { mutableStateOf(false) }
+        var vertexOpen by rememberSaveable { mutableStateOf(false) }
+        var robinOpen by rememberSaveable { mutableStateOf(false) }
+        var geminiOpen by rememberSaveable { mutableStateOf(false) }
+        val robinAccounts = preferences.robinAccounts
+        val vertexKeys = preferences.vertexKeys
+        val geminiApiKeys = preferences.geminiApiKeys
+        val colors = MaterialTheme.colorScheme
+        LazyColumn(
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            item {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    SectionTitle("渠道项目（4 个）")
+                    Text("点击展开管理账号 / Key", style = MaterialTheme.typography.labelSmall, color = colors.outline)
+                }
+            }
             item {
                 val now = deadlineClock(deadlines)
-                GatewayCard {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                            Text(number(preferences.availableAccountCount(now, unsupportedAccountIds)),
-                                style = MaterialTheme.typography.headlineSmall.copy(fontFeatureSettings = "tnum"),
-                                fontWeight = FontWeight.Bold)
-                            Text("/ ${number(accounts.size)} 可参与调度", style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        Column(
-                            Modifier.clip(MaterialTheme.shapes.small)
-                                .clickable(onClickLabel = "查看全部账号模型额度") { nav.openQuotas(null) }
-                                .heightIn(min = 48.dp).padding(horizontal = 4.dp),
-                            horizontalAlignment = Alignment.End,
-                            verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
-                        ) {
-                            val tone = MaterialTheme.colorScheme.primary
-                            Text(number(today.size), style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
-                                color = tone, fontWeight = FontWeight.Bold)
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text("查看全池额度", style = MaterialTheme.typography.labelMedium, color = tone, fontWeight = FontWeight.SemiBold)
-                                Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null, Modifier.size(15.dp), tint = tone)
-                            }
-                        }
-                    }
-                    if (accounts.isNotEmpty()) PoolHealth(accounts, now, unsupportedAccountIds, pageStatuses = signerStatuses)
-                    HorizontalDivider()
-                    QuotaDayCaption(quota, showsCountdown = true)
+                CollapsibleProject(
+                    title = "Playground",
+                    badge = "pg-",
+                    subtitle = "${number(accounts.size)} 个账号 · ${number(preferences.availableAccountCount(now, unsupportedAccountIds))} 个可参与调度",
+                    icon = Icons.Outlined.Person,
+                    tint = colors.primary,
+                    expanded = poolOpen,
+                    onToggle = { poolOpen = !poolOpen },
+                ) {
+                    PoolProjectContent(runtime, nav, phase, catalogAccounts, unsupportedAccountIds)
                 }
             }
-            item { SectionTitle("调度方式") }
             item {
-                GatewayCard {
-                    FunctionChoices(
-                        RoutingStrategy.entries, preferences.config.routing, title = { it.label }, horizontal = true,
-                        icon = { if (it == RoutingStrategy.STICKY) BridgeIcons.Priority else Icons.Outlined.Refresh },
-                    ) { strategy ->
-                        scope.perform(runtime) { runtime.saveConfig { it.copy(routing = strategy) } }
-                    }
-                    Text(if (preferences.config.routing == RoutingStrategy.STICKY) "优先使用顺位最靠前的可用账号，失败或冷却时自动切换。"
-                        else "按可用账号的顺位依次轮换。",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                CollapsibleProject(
+                    title = "Vertex Express",
+                    badge = "ver-",
+                    subtitle = "已配置 ${vertexKeys.count { it.key.isNotBlank() }} 个 Key · ${VertexModels.list().size} 个 ver- 模型",
+                    icon = BridgeIcons.Vertex,
+                    tint = colors.tertiary,
+                    expanded = vertexOpen,
+                    onToggle = { vertexOpen = !vertexOpen },
+                ) {
+                    VertexProjectContent(runtime, nav)
                 }
             }
-            item { SectionTitle("账号") }
-            if (accounts.isEmpty()) item {
-                GatewayCard {
-                    Column(
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = MaterialTheme.colorScheme.primaryContainer,
-                            modifier = Modifier.size(48.dp),
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(Icons.Outlined.Person, null, tint = MaterialTheme.colorScheme.onPrimaryContainer)
-                            }
-                        }
-                        Text("暂无账号", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                        Text(
-                            "添加 Google 账号后即可开始使用，支持网页登录或导入 Cookie。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            textAlign = TextAlign.Center,
-                        )
-                        Button(onClick = { nav.open(Page.Add) }, modifier = Modifier.fillMaxWidth()) {
-                            Icon(Icons.Outlined.Add, null, modifier = Modifier.size(18.dp))
-                            Text(" 添加账号")
-                        }
-                    }
+            item {
+                CollapsibleProject(
+                    title = "Robin 渠道",
+                    badge = "rb-",
+                    subtitle = "已授权 ${robinAccounts.count { it.signedIn && !it.loginRequired }} / ${robinAccounts.size} 个账号 · Gemini App 协议",
+                    icon = BridgeIcons.Globe,
+                    tint = colors.secondary,
+                    expanded = robinOpen,
+                    onToggle = { robinOpen = !robinOpen },
+                ) {
+                    RobinProjectContent(runtime, nav)
                 }
             }
-            itemsIndexed(accounts, key = { _, account -> account.id }) { index, account ->
-                AccountCard(
-                    runtime, nav, account, index, running, preferences.regionPause != null,
-                    account.id in refreshing, signerStatuses[account.id], byAccount[account.id],
-                    storageUnavailable = account.id in unsupportedAccountIds,
-                    loginIssue = runtime.signers.loginIssue(account.id, webView),
-                    canDisplay = runtime.signers.canDisplay(account),
-                )
+            item {
+                CollapsibleProject(
+                    title = "Gemini API 免费 Key",
+                    badge = "ai-",
+                    subtitle = "已配置 ${geminiApiKeys.count { it.key.isNotBlank() }} 个 Key · ${GeminiApiModels.list().size} 个 ai- 模型",
+                    icon = BridgeIcons.Key,
+                    tint = colors.tertiary,
+                    expanded = geminiOpen,
+                    onToggle = { geminiOpen = !geminiOpen },
+                ) {
+                    GeminiApiProjectContent(runtime, nav)
+                }
             }
         }
     }
 }
 
 @Composable
-private fun AccountCard(runtime: BridgeRuntime, nav: BridgeNavigation, account: Account, index: Int, running: Boolean,
+internal fun AccountCard(runtime: BridgeRuntime, nav: BridgeNavigation, account: Account, index: Int, running: Boolean,
     regionPaused: Boolean, refreshing: Boolean, pageStatus: String?, calls: InvocationCounts?,
     storageUnavailable: Boolean, loginIssue: String?, canDisplay: Boolean) {
     val scope = rememberCoroutineScope()
@@ -288,102 +269,166 @@ private fun AccountCard(runtime: BridgeRuntime, nav: BridgeNavigation, account: 
     val now = deadlineClock(remember(account.cooldowns) { account.cooldowns.values.map { it.until } })
     val globalCooldown = account.cooldown("", now)
     val status = accountDisplayStatus(account, now, storageUnavailable, pageStatus)
-    val secondaryStatus = secondaryAccountStatus(status, pageStatus)
     val statusTone = status.tone()
     val colors = MaterialTheme.colorScheme
     val verification = account.verification
     val signedIn = account.signedIn && !account.loginRequired && !storageUnavailable
     val clearsCooldownOnCard = signedIn && account.verification == null && globalCooldown != null
-    GatewayCard {
+    val address = account.email.trim()
+
+    Column(
+        Modifier.fillMaxWidth().padding(start = 11.dp, end = 8.dp, top = 8.dp, bottom = 7.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            AccountIdentity(account, index + 1, status, Modifier.weight(1f))
+            Box(
+                Modifier.size(26.dp).background(statusTone.copy(alpha = 0.11f), RoundedCornerShape(7.dp)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    "${index + 1}",
+                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                    fontWeight = FontWeight.SemiBold,
+                    color = statusTone,
+                )
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Text(
+                        account.label,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (account.tier != AccountTier.UNKNOWN) Badge(account.tier.label, tierColor(account.tier))
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    if (status == AccountDisplayStatus.COOLDOWN && globalCooldown != null) {
+                        CountdownText(globalCooldown.until, MaterialTheme.typography.labelSmall, "冷却 ", color = statusTone)
+                    } else {
+                        DotStatusText(status.title, statusTone)
+                    }
+                    Box(Modifier.weight(1f)) {
+                        Row(
+                            Modifier.fillMaxWidth().clip(RoundedCornerShape(4.dp)).combinedClickable(
+                                enabled = address.isNotEmpty(),
+                                onClick = { nav.showEmail = !nav.showEmail },
+                                onLongClick = { emailMenu = true },
+                                onLongClickLabel = "复制邮箱",
+                            ),
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (address.isEmpty()) {
+                                Text(
+                                    if (account.signedIn) "邮箱待同步" else "尚未登录 Google 账号",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            } else {
+                                val visible = if (nav.showEmail) address else account.maskedEmail
+                                Text(
+                                    visible,
+                                    fontFamily = FontFamily.Monospace,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Icon(
+                                    if (nav.showEmail) BridgeIcons.Visible else BridgeIcons.Hidden,
+                                    contentDescription = if (nav.showEmail) "隐藏邮箱" else "显示邮箱",
+                                    modifier = Modifier.size(13.dp),
+                                    tint = colors.outline,
+                                )
+                            }
+                        }
+                        DropdownMenu(expanded = emailMenu, onDismissRequest = { emailMenu = false }) {
+                            DropdownMenuItem(text = { Text("复制邮箱") }, onClick = {
+                                emailMenu = false
+                                copyText(context, "Google 邮箱", address, sensitive = true)
+                                toast("已复制邮箱")
+                            })
+                        }
+                    }
+                }
+            }
             Switch(checked = account.enabled, onCheckedChange = { value ->
                 scope.perform(runtime) { runtime.state.updateAccount(account.id) { it.copy(enabled = value) } }
             })
         }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            if (status == AccountDisplayStatus.COOLDOWN && globalCooldown != null) {
-                Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.size(6.dp).background(statusTone, CircleShape))
-                    CountdownText(globalCooldown.until, MaterialTheme.typography.labelMedium, "冷却 ", color = statusTone)
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            when {
+                !signedIn -> {
+                    if (loginIssue == null) CompactAccountAction(account.loginActionTitle, BridgeIcons.Globe) {
+                        nav.openLogin(account, runtime.signers.requiresReloginConfirmation(account))
+                    }
+                    CompactAccountAction("导入 Cookie", BridgeIcons.Import, tone = colors.onSurfaceVariant) {
+                        nav.open(Page.Import(account.id, account.label))
+                    }
                 }
-            } else {
-                DotStatusText(status.title, statusTone)
-            }
-            Spacer(Modifier.weight(1f))
-            if (secondaryStatus != null) {
-                Text(
-                    secondaryStatus,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = colors.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-        Box {
-            val address = account.email.trim()
-            Surface(shape = RoundedCornerShape(8.dp), color = colors.surfaceContainerLowest, contentColor = colors.onSurfaceVariant) {
-                Row(Modifier.fillMaxWidth().combinedClickable(enabled = address.isNotEmpty(), onClick = { nav.showEmail = !nav.showEmail },
-                    onLongClick = { emailMenu = true }, onLongClickLabel = "复制邮箱").padding(9.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Icon(Icons.Outlined.Email, null, Modifier.size(17.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                    if (address.isEmpty()) {
-                        Text(if (account.signedIn) "邮箱待同步" else "尚未登录 Google 账号", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                    } else {
-                        val visible = if (nav.showEmail) address else account.maskedEmail
-                        val sizing = if (nav.showEmail) account.maskedEmail else address
-                        Box(Modifier.weight(1f)) {
-                            Text(sizing, Modifier.alpha(0f).clearAndSetSemantics {}, fontFamily = FontFamily.Monospace,
-                                style = MaterialTheme.typography.bodySmall)
-                            Text(visible, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                account.verification != null -> {
+                    if (canDisplay) CompactAccountAction("查看网页", BridgeIcons.Browser, enabled = running, tone = pendingAccountColor()) {
+                        nav.open(Page.Web(account.id))
+                    }
+                    CompactAccountAction("已验证，恢复使用", Icons.Outlined.CheckCircle) {
+                        scope.perform(runtime) { runtime.state.updateAccount(account.id, account.revision) { it.copy(verification = null) } }
+                    }
+                }
+                else -> {
+                    CompactAccountAction(
+                        if (refreshing) "刷新中" else "刷新",
+                        Icons.Outlined.Refresh,
+                        enabled = running && !regionPaused && !refreshing,
+                        tone = colors.onSurfaceVariant,
+                    ) {
+                        scope.perform(runtime) { runtime.refresh(account) }
+                    }
+                    if (clearsCooldownOnCard) {
+                        CompactAccountAction("清除冷却", Icons.Outlined.Delete, tone = colors.error) {
+                            scope.perform(runtime) { clearCooldowns(runtime, account) }
                         }
-                        Icon(if (nav.showEmail) BridgeIcons.Visible else BridgeIcons.Hidden, null, Modifier.size(17.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    } else if (canDisplay) {
+                        CompactAccountAction("查看网页", BridgeIcons.Browser, enabled = running, tone = colors.onSurfaceVariant) {
+                            nav.open(Page.Web(account.id))
+                        }
                     }
                 }
             }
-            DropdownMenu(expanded = emailMenu, onDismissRequest = { emailMenu = false }) {
-                DropdownMenuItem(text = { Text("复制邮箱") }, onClick = {
-                    emailMenu = false; copyText(context, "Google 邮箱", address, sensitive = true); toast("已复制邮箱")
-                })
-            }
-        }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-            Surface(
-                modifier = Modifier.weight(1f).heightIn(min = 34.dp),
-                shape = RoundedCornerShape(9.dp),
-                color = colors.surfaceContainerLowest,
-                contentColor = colors.onSurface,
-                onClick = { nav.calls(account.id) },
-            ) {
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 11.dp, vertical = 7.dp),
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    val style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum")
-                    Text("本周期调用", style = style, color = colors.onSurfaceVariant)
-                    Spacer(Modifier.weight(1f))
-                    Text("${number(calls?.total ?: 0)} 次", style = style, fontWeight = FontWeight.SemiBold, color = colors.onSurface)
-                    Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null, Modifier.size(14.dp), tint = colors.outline)
-                }
-            }
-            Surface(
-                modifier = Modifier.heightIn(min = 34.dp),
-                shape = RoundedCornerShape(9.dp),
-                color = colors.primaryContainer,
-                contentColor = colors.primary,
-                onClick = { nav.openQuotas(account.id) },
-            ) {
-                Row(
-                    Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
-                    horizontalArrangement = Arrangement.spacedBy(3.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("模型额度", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-                    Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null, Modifier.size(14.dp))
-                }
-            }
+            Spacer(Modifier.weight(1f))
+            Text(
+                "调用 ${number(calls?.total ?: 0)}",
+                modifier = Modifier.clip(RoundedCornerShape(6.dp)).clickable(onClickLabel = "查看本周期调用") { nav.calls(account.id) },
+                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                color = colors.onSurfaceVariant,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+            )
+            Text(
+                "额度",
+                modifier = Modifier.clip(RoundedCornerShape(6.dp)).clickable(onClickLabel = "查看模型额度") { nav.openQuotas(account.id) }
+                    .padding(horizontal = 2.dp),
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.primary,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+            )
+            AccountActionsMenu(runtime, nav, account, running, credentialActionsOnCard = !signedIn, trigger = { open ->
+                Box(
+                    Modifier.size(26.dp).clip(RoundedCornerShape(7.dp))
+                        .background(colors.surfaceContainerLow)
+                        .clickable(onClickLabel = "账号操作", onClick = open),
+                    contentAlignment = Alignment.Center,
+                ) { Icon(Icons.Outlined.MoreVert, "账号操作", Modifier.size(16.dp), tint = colors.onSurfaceVariant) }
+            })
         }
         if (storageUnavailable && account.signedIn || account.loginRequired) {
             val reason = if (storageUnavailable && account.signedIn) "当前系统 WebView 无法读取此账号的登录状态" else "认证失败"
@@ -397,36 +442,31 @@ private fun AccountCard(runtime: BridgeRuntime, nav: BridgeNavigation, account: 
         } else if (globalCooldown != null && globalCooldown.reason.isNotBlank()) {
             AccountNotice(globalCooldown.reason, colors.error)
         }
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            when {
-                !signedIn -> AccountCredentialButtons(runtime, nav, account, loginIssue == null)
-                account.verification != null -> {
-                    if (canDisplay) {
-                        AccountActionButton("查看网页", BridgeIcons.Browser, enabled = running, tone = pendingAccountColor()) {
-                            nav.open(Page.Web(account.id))
-                        }
-                    }
-                    AccountActionButton("已验证，恢复使用", Icons.Outlined.CheckCircle) {
-                        scope.perform(runtime) { runtime.state.updateAccount(account.id, account.revision) { it.copy(verification = null) } }
-                    }
-                }
-                else -> {
-                    AccountActionButton(if (refreshing) "刷新中" else "刷新", Icons.Outlined.Refresh,
-                        enabled = running && !regionPaused && !refreshing) {
-                        scope.perform(runtime) { runtime.refresh(account) }
-                    }
-                    if (clearsCooldownOnCard) {
-                        AccountActionButton("清除冷却", Icons.Outlined.Delete, tone = colors.error) {
-                            scope.perform(runtime) { clearCooldowns(runtime, account) }
-                        }
-                    } else if (canDisplay) {
-                        AccountActionButton("查看网页", BridgeIcons.Browser, enabled = running) {
-                            nav.open(Page.Web(account.id))
-                        }
-                    }
-                }
-            }
-            AccountActionsMenu(runtime, nav, account, running, credentialActionsOnCard = !signedIn)
+    }
+}
+
+@Composable
+private fun CompactAccountAction(
+    label: String,
+    icon: ImageVector? = null,
+    enabled: Boolean = true,
+    tone: Color = MaterialTheme.colorScheme.primary,
+    onClick: () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        shape = RoundedCornerShape(7.dp),
+        color = tone.copy(alpha = 0.10f),
+        contentColor = tone,
+    ) {
+        Row(
+            Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (icon != null) Icon(icon, null, Modifier.size(13.dp))
+            Text(label, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, maxLines = 1)
         }
     }
 }

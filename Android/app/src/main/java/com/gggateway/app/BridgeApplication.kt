@@ -25,6 +25,7 @@ import com.gggateway.gateway.PlaygroundClient
 import com.gggateway.gateway.RawTrafficStore
 import com.gggateway.gateway.RuntimeLogStore
 import com.gggateway.gateway.StreamPower
+import com.gggateway.gateway.VertexClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -48,11 +49,17 @@ class BridgeApplication : Application() {
     // Measured on the main thread. A running foreground service does not imply a visible UI.
     internal var startedActivities = 0
     val runtime: BridgeRuntime by lazy { BridgeRuntime(this) }
+
+    override fun onCreate() {
+        super.onCreate()
+        ProxyStore.init(this)
+    }
 }
 
 class BridgeRuntime(val context: Context) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     internal val updateChecker = AppUpdateChecker(context, scope)
+    internal val updateInstaller = AppUpdateInstaller(context)
     val issue = MutableStateFlow<String?>(null)
     val transitioning = MutableStateFlow(false)
     val serviceRequested = MutableStateFlow(false)
@@ -114,8 +121,15 @@ class BridgeRuntime(val context: Context) {
         captures,
         onRegionPaused = { message -> signers.pauseForRegion(message) },
     )
-    val gateway = LocalGateway(state, client, invocations, logs, captures, RequestPower(context),
-        elapsedTime = SystemClock::elapsedRealtime)
+    // Vertex Express channel (`ver-` models): same service, port, API key, tunnel and keep-alive as the account pool.
+    val vertex: VertexClient = VertexClient(state, logs)
+    // Robin channel (`rb-` models): Google OAuth accounts on the Gemini mobile app backend.
+    val robin: com.gggateway.gateway.RobinClient = com.gggateway.gateway.RobinClient(state, logs)
+    // Gemini API free-tier channel (`ai-` models): pasted AIza keys on the public Gemini API endpoint.
+    val geminiApi: com.gggateway.gateway.GeminiApiClient = com.gggateway.gateway.GeminiApiClient(state, logs)
+    internal val power = RequestPower(context)
+    val gateway = LocalGateway(state, client, invocations, logs, captures, power,
+        elapsedTime = SystemClock::elapsedRealtime, vertex = vertex, robin = robin, geminiApi = geminiApi)
     val tunnel = CloudflareTunnelClient(
         localPortProvider = { gateway.boundPort },
         apiKeyProvider = { state.snapshot.config.apiKey },
@@ -134,7 +148,9 @@ class BridgeRuntime(val context: Context) {
         captures.load()
         invocations.prune()
         runCatching { context.cacheDir.resolve("last_auth_failure_diag.json").delete() }
-        if (!settingsUnreadable.value) cleanWebProfiles()
+        if (!settingsUnreadable.value) {
+            cleanWebProfiles()
+        }
     }
 
     init {
@@ -321,22 +337,47 @@ class BridgeRuntime(val context: Context) {
         if (gateway.phase.value == GatewayPhase.RUNNING) scope.launch { client.refreshAll() }
     }
 
-    private class RequestPower(context: Context) : StreamPower {
+    internal class RequestPower(context: Context) : StreamPower {
         private val power = context.getSystemService(PowerManager::class.java)
         private val wifi = context.getSystemService(WifiManager::class.java)
         private val guard = Any()
         private var clients = 0
+        private var serviceActive = false
         private var wake: PowerManager.WakeLock? = null
         private var wireless: WifiManager.WifiLock? = null
+
+        /** 服务运行期间持续持有唤醒锁与 WLAN 锁，避免锁屏后空闲阶段被休眠导致客户端断联。 */
+        fun setServiceActive(active: Boolean) {
+            synchronized(guard) {
+                if (serviceActive == active) return
+                serviceActive = active
+                syncLocks()
+            }
+        }
 
         override fun acquire(): AutoCloseable {
             synchronized(guard) {
                 clients++
+                syncLocks()
+            }
+            val done = AtomicBoolean()
+            return AutoCloseable {
+                if (done.compareAndSet(false, true)) synchronized(guard) {
+                    clients = (clients - 1).coerceAtLeast(0)
+                    syncLocks()
+                }
+            }
+        }
+
+        private fun syncLocks() {
+            if (serviceActive || clients > 0) {
                 runCatching {
                     val lock = wake ?: power?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "GGGateway:Request")?.apply {
                         setReferenceCounted(false)
                     }?.also { wake = it }
-                    lock?.acquire(35 * 60_000L)
+                    if (lock != null) {
+                        if (serviceActive) lock.acquire() else lock.acquire(35 * 60_000L)
+                    }
                 }
                 if (wireless?.isHeld != true) {
                     wireless = runCatching {
@@ -346,17 +387,11 @@ class BridgeRuntime(val context: Context) {
                         }
                     }.getOrNull()
                 }
-            }
-            val done = AtomicBoolean()
-            return AutoCloseable {
-                if (done.compareAndSet(false, true)) synchronized(guard) {
-                    if (--clients == 0) {
-                        runCatching { wake?.takeIf { it.isHeld }?.release() }
-                        runCatching { wireless?.takeIf { it.isHeld }?.release() }
-                        wake = null
-                        wireless = null
-                    }
-                }
+            } else {
+                runCatching { wake?.takeIf { it.isHeld }?.release() }
+                runCatching { wireless?.takeIf { it.isHeld }?.release() }
+                wake = null
+                wireless = null
             }
         }
     }

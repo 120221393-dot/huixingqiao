@@ -137,6 +137,10 @@ import com.gggateway.gateway.LogLaunch
 import com.gggateway.gateway.ModelQuotaStore
 import com.gggateway.gateway.QuotaDay
 import com.gggateway.gateway.RuntimeLog
+import com.gggateway.gateway.VertexCost
+import com.gggateway.gateway.VertexModels
+import com.gggateway.gateway.RobinModels
+import com.gggateway.gateway.GeminiApiModels
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -1303,6 +1307,21 @@ internal fun InvocationRow(record: InvocationRecord, open: () -> Unit, compact: 
             }
         }
         InvocationTimingLine(record, compact)
+        if (!compact && record.status == InvocationStatus.ACTIVE) {
+            val answer = record.answerPreview.trim()
+            val thought = record.thoughtPreview.trim()
+            val preview = answer.ifEmpty { thought }
+            if (preview.isNotEmpty()) {
+                val isThought = answer.isEmpty()
+                Text(
+                    (if (isThought) "思考 · " else "正文 · ") + preview.takeLast(90).replace('\n', ' ').trim(),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (isThought) thinkingColor() else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
         InvocationTags(record, schedulingOnly = compact)
     }
 }
@@ -1331,20 +1350,23 @@ private fun InvocationTimingLine(record: InvocationRecord, compact: Boolean) {
             if (input != null && output != null) add("输入 ${number(input)} · 输出 ${number(output)}")
         }
         record.ttftMs?.let { add("首字 ${duration(it)}") }
-        if (record.stream && record.ttftMs == null && active) add("等待首字")
+        if (active && isThinkingLive(record)) add("思考中")
+        else if (active && record.livePhase == "tool") add("调用工具中")
+        else if (record.stream && record.ttftMs == null && active) add("等待首字")
         record.durationMs?.let { add("耗时 ${duration(it)}") }
         elapsedSeconds?.let { add("已用 ${it}s") }
         if (!compact) record.tokensPerSecond?.let { add(generationSpeed(it)) }
     }
     val generating = !compact && record.stream && active && record.ttftMs != null
     if (timings.isEmpty() && !generating) return
+    val liveLabel = if (isThinkingLive(record)) "思考中" else "生成中"
     val colors = MaterialTheme.colorScheme
     Text(
         buildAnnotatedString {
             append(timings.joinToString(" · "))
-            if (generating) {
+            if (generating && liveLabel !in timings) {
                 if (timings.isNotEmpty()) append(" · ")
-                withStyle(SpanStyle(color = colors.primary)) { append("生成中") }
+                withStyle(SpanStyle(color = colors.primary)) { append(liveLabel) }
             }
         },
         style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
@@ -1491,6 +1513,16 @@ private fun InvocationDetail(record: InvocationRecord, capture: String?, saveCap
                 }
             }
         }
+        if (record.status == InvocationStatus.ACTIVE) {
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                    SectionTitle("实时动态")
+                    LiveActivityCard(record, compact = false)
+                }
+            }
+        } else if (record.thoughtPreview.isNotBlank() || record.answerPreview.isNotBlank()) {
+            item { OutputPreviewCard(record) }
+        }
         item { InvocationMetrics(record) }
         if (record.events.isNotEmpty()) item { InvocationTimeline(record.events) }
         if (record.inputTotal != null || record.outputTotal != null) item { TokenComposition(record) }
@@ -1516,6 +1548,18 @@ private fun InvocationDetail(record: InvocationRecord, capture: String?, saveCap
                             if (record.switchCount > 0) add("尝试 ${record.switchCount + 1} 个")
                         }.joinToString(" · ")
                         DetailValue(if (record.status == InvocationStatus.SUCCESS) "命中账号" else "最后尝试账号", account)
+                    }
+                    if (record.channel == VertexModels.CHANNEL) {
+                        DetailValue("渠道", "${VertexModels.DISPLAY_CHANNEL}（${VertexModels.PREFIX}* · 与 Playground 共用同一网关）")
+                    }
+                    if (record.channel == RobinModels.CHANNEL) {
+                        DetailValue("渠道", "${RobinModels.DISPLAY_CHANNEL}（${RobinModels.PREFIX}* · Google OAuth 授权 · 与 Playground/Vertex 共用同一网关）")
+                    }
+                    if (record.channel == GeminiApiModels.CHANNEL) {
+                        DetailValue("渠道", "${GeminiApiModels.DISPLAY_CHANNEL}（${GeminiApiModels.PREFIX}* · Google AI Studio 免费层 · 与其它渠道共用同一网关）")
+                    }
+                    record.estimatedUsd?.let { usd ->
+                        DetailValue("估算费用", "${VertexCost.formatUsd(usd)} · ${VertexCost.formatCny(usd)}（按官网标价估算，非账单）")
                     }
                     DetailValue("重试 / 续写", "${record.retryCount} 次 / ${record.continued} 轮", monospaced = true)
                     record.finishReason?.let { DetailValue("上游结束原因", it, monospaced = true) }
@@ -1586,6 +1630,7 @@ private fun InvocationTimeline(events: List<InvocationEvent>) {
 private val InvocationEvent.timelineTitle: String
     get() = when (title) {
         "选中账号" -> "选择账号"
+        "选中渠道" -> "选择渠道"
         "网页签名" -> "签名完成"
         "收到首包", "收到上游首段响应" -> "首段响应"
         "长输出续写" -> "自动续写"
@@ -1610,6 +1655,9 @@ private fun timelineStyle(title: String): Pair<ImageVector, Color> {
         "解析模型" -> BridgeIcons.Processor to colors.onSurfaceVariant
         "选中账号", "选择账号" -> Icons.Outlined.Person to colors.primary
         "切换账号" -> BridgeIcons.Swap to colors.primary
+        "选中渠道", "选择渠道" -> BridgeIcons.Vertex to colors.tertiary
+        "切换 Key" -> BridgeIcons.Swap to colors.tertiary
+        "切换区域" -> BridgeIcons.Globe to pendingAccountColor()
         "重试" -> Icons.Outlined.Refresh to pendingAccountColor()
         "跳过账号", "模型冷却" -> BridgeIcons.Clock to pendingAccountColor()
         "签名完成", "网页签名" -> Icons.Outlined.Edit to colors.primary

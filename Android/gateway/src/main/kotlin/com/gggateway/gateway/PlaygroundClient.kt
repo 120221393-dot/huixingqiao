@@ -17,6 +17,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -50,8 +51,12 @@ class PlaygroundClient(
     private val rpcBase: String = Playground.RPC,
     private val onRegionPaused: (suspend (String) -> Unit)? = null,
     private val socketFactory: SocketFactory? = null,
+    /** Upper bound for the pre-request tier probe so a slow control RPC cannot delay sending the generation request. */
+    private val tierProbeTimeoutMs: Long = 1_500L,
 ) {
     private val connectionPool = ConnectionPool()
+    /** Models whose upstream rejected the continuation parameters; requests to them go out as plain calls. */
+    private val continuationRejected = ConcurrentHashMap.newKeySet<String>()
     internal val http = OkHttpClient.Builder().connectionPool(connectionPool).cookieJar(CookieJar.NO_COOKIES)
         .apply { socketFactory?.let(::socketFactory) }
         .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
@@ -219,7 +224,13 @@ class PlaygroundClient(
     private suspend fun resolveTierIfUnknown(account: Account, session: SessionMaterial) {
         val current = currentAccount(account) ?: return
         if (current.tier != AccountTier.UNKNOWN) return
-        val tier = fetchAccountTier(account, session)
+        // Runs after signing and before the generation request. Bound the wait so a slow/flaky control
+        // endpoint (up to the 12s metadata timeout) cannot add seconds of latency to every call.
+        val tier = if (tierProbeTimeoutMs > 0L) {
+            withTimeoutOrNull(tierProbeTimeoutMs) { fetchAccountTier(account, session) } ?: AccountTier.UNKNOWN
+        } else {
+            fetchAccountTier(account, session)
+        }
         if (tier != AccountTier.UNKNOWN) {
             var updated = false
             state.updateAccount(account.id, account.revision) {
@@ -308,7 +319,8 @@ class PlaygroundClient(
             }
             trace.select(account, settings.routing)
             val diagnostics = UpstreamDiagnostics(logs, account.id, trace.record.id)
-            val continuation = OutputContinuation.create(spec.model, wire)
+            var continuation = OutputContinuation.create(spec.model, wire)
+                ?.takeUnless { spec.model.name in continuationRejected }
             var responseId: String? = null
             var cachedProof: String? = null
             var refreshed = false
@@ -430,6 +442,21 @@ class PlaygroundClient(
                         break
                     }
                     val failure = error as? GatewayFailure ?: classifyUpstreamTransportFailure(error, hadOutput = roundProduced)
+                    if (continuation != null && continuation.number == 1 && !roundProduced && failure.status == 400) {
+                        // Any first-round 400 with no output could be the upstream rejecting the continuation
+                        // fields (slot 45 / checkpoint); wording differs per model. Remember the model and
+                        // resend the same request plain once; a real client-side 400 will repeat and surface.
+                        continuationRejected += model
+                        continuation = null
+                        val hinted = isContinuationRejection(failure.message.orEmpty())
+                        logs.log(
+                            "Upstream",
+                            "[${account.label}] $model 首轮 400${if (hinted) "（续写参数提示）" else ""}，去掉续写参数后重试：${failure.message.orEmpty().take(200)}",
+                            LogLevel.WARN,
+                        )
+                        trace.retry("${account.label} · 上游返回 400，改用普通请求重试")
+                        continue
+                    }
                     trace.attemptFailed(account.label, failure.message.orEmpty().ifBlank { "HTTP ${failure.status}" })
                     if (failure is UpstreamFailure && failure.kind == UpstreamFailureKind.REGION) {
                         pauseForRegion()
@@ -665,9 +692,16 @@ class PlaygroundClient(
         }
     }
 
+    private fun isContinuationRejection(message: String): Boolean {
+        val text = message.lowercase(Locale.ROOT)
+        return CONTINUATION_REJECTION_HINTS.any { it in text }
+    }
+
     private companion object {
         val COOLDOWN_TIME_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.ROOT)
         val COOLDOWN_DATE_TIME_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("M/d HH:mm", Locale.ROOT)
+        val CONTINUATION_REJECTION_HINTS = listOf("continue_output", "continueoutput", "continue output",
+            "continuation", "checkpoint", "续写")
     }
 }
 

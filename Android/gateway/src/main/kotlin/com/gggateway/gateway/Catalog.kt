@@ -16,8 +16,10 @@ data class CatalogModel(
     val minimumTier: AccountTier? = null,
     val thinkingLevels: List<String>? = null,
     val requiresPaidPlan: Boolean? = null,
+    /** Model-id prefix: `pg-` for the account-pool channel, `ver-` for Vertex Express, `rb-` for Robin. */
+    val prefix: String = "pg-",
 ) {
-    val id: String get() = "pg-$name"
+    val id: String get() = "$prefix$name"
     val totalOutput: Long? get() = continuationLimit ?: outputLimit
     val effectiveRequiresPaidPlan: Boolean
         get() = requiresPaidPlan ?: Catalog.builtInRequiresPaidPlan(name)
@@ -100,8 +102,16 @@ enum class ModelFamily(val label: String) {
     }
 }
 
-data class Catalog(val entries: List<CatalogEntry>, val usesDefaults: Boolean) {
+data class Catalog(
+    val entries: List<CatalogEntry>,
+    val usesDefaults: Boolean,
+    /** Vertex Express models (`ver-` prefix) served by the same gateway alongside the account pool. */
+    val vertexModels: List<CatalogModel> = emptyList(),
+) {
     val models: List<CatalogModel> get() = entries.filter { it.requiresTier == null }.map { it.model }
+
+    /** Every model-id exposed by /v1/models and /v1beta/models: account pool first, then Vertex Express. */
+    val allModels: List<CatalogModel> get() = models + vertexModels
 
     // Only direct requests use this fallback. The public listing stays tied to discovery.
     internal fun requestEntry(name: String): CatalogEntry? =
@@ -136,15 +146,15 @@ data class Catalog(val entries: List<CatalogEntry>, val usesDefaults: Boolean) {
     fun list(protocol: ApiProtocol, query: Map<String, String>): JsonElement = when (protocol) {
         ApiProtocol.GEMINI -> {
             val start = query["pageToken"]?.let { cursor(it) + 1 } ?: 0
-            val candidates = models.drop(start)
+            val candidates = allModels.drop(start)
             val page = candidates.take(size(query["pageSize"], 50))
             objectOf("models" to JsonArray(page.map { details(it, protocol) }),
                 "nextPageToken" to value(page.lastOrNull()?.id?.takeIf { candidates.size > page.size }))
         }
-        else -> objectOf("object" to value("list"), "data" to JsonArray(models.map { details(it, protocol) }))
+        else -> objectOf("object" to value("list"), "data" to JsonArray(allModels.map { details(it, protocol) }))
     }
 
-    private fun cursor(id: String): Int = models.indexOfFirst { it.id == id }.also {
+    private fun cursor(id: String): Int = allModels.indexOfFirst { it.id == id }.also {
         require(it >= 0) { "Invalid model list pagination parameters" }
     }
 
@@ -265,22 +275,30 @@ data class Catalog(val entries: List<CatalogEntry>, val usesDefaults: Boolean) {
                     emptyList()
                 }
                 val requiresPaidPlan = row[95].boolean == true || row[95].integer == 1
+                // Capability 91 only advertises native continuation checkpoints (currently gemini-4-* / helium),
+                // but long-output continuation is enabled for every Playground model; if an upstream rejects the
+                // continuation parameters PlaygroundClient retries the same request without them.
+                val declaredContinuation = listOfNotNull(row[85].long, limit).firstOrNull { it > 0 } ?: 0L
+                val continuationLimit = maxOf(DEFAULT_CONTINUATION_LIMIT, declaredContinuation)
                 CatalogModel(name, row[3].text ?: name, row[2].text, row[4].text, row[5].long, limit,
-                    listOfNotNull(row[85].long, limit).firstOrNull { it > 0 }.takeIf { 91 in capabilities },
+                    continuationLimit,
                     if (3 in modes) AccountTier.PRO else AccountTier.ULTRA.takeIf { 4 in modes },
                     thinkingLevels,
                     requiresPaidPlan)
             }.distinctBy { it.name }
         }
 
-        fun merge(accounts: List<Account>): Catalog {
+        fun merge(accounts: List<Account>, vertexModels: List<CatalogModel> = emptyList()): Catalog {
             val loggedIn = accounts.filter { it.enabled && it.signedIn && !it.loginRequired }
             val defaults = loggedIn.none { account ->
                 account.models.orEmpty().any { it.name.matches(validId) && !isExcludedAlias(it.name) }
             }
             val entries = linkedMapOf<String, CatalogEntry>()
             for (account in loggedIn) {
-                for (candidate in if (defaults) builtIn else account.models.orEmpty()) {
+                for (raw in if (defaults) builtIn else account.models.orEmpty()) {
+                    // Older saved catalogs (and upstream models without continuation metadata) get the
+                    // continuation ceiling here so long-output continuation is on for every Playground model.
+                    val candidate = if (raw.continuationLimit == null) raw.copy(continuationLimit = DEFAULT_CONTINUATION_LIMIT) else raw
                     if (!candidate.name.matches(validId) || isExcludedAlias(candidate.name)) continue
                     val previous = entries[candidate.name]
                     val ids = previous?.accountIds.orEmpty()
@@ -300,8 +318,8 @@ data class Catalog(val entries: List<CatalogEntry>, val usesDefaults: Boolean) {
                     entries[candidate.name] = CatalogEntry(model, if (eligible) ids + account.id else ids)
                 }
             }
-            if (defaults && loggedIn.isEmpty()) return Catalog(builtIn.map { CatalogEntry(it.copy(minimumTier = null, requiresPaidPlan = false), emptySet()) }, true)
-            return Catalog(entries.values.sortedBy { it.model.name }, defaults)
+            if (defaults && loggedIn.isEmpty()) return Catalog(builtIn.map { CatalogEntry(it.copy(minimumTier = null, requiresPaidPlan = false), emptySet()) }, true, vertexModels)
+            return Catalog(entries.values.sortedBy { it.model.name }, defaults, vertexModels)
         }
 
         private val builtIn = listOf("gemini-3-flash-preview", "gemini-3.1-flash-lite", "gemini-3.1-pro-preview",
@@ -309,8 +327,7 @@ data class Catalog(val entries: List<CatalogEntry>, val usesDefaults: Boolean) {
             "gemini-4-hydrogen", "gemini-4-neon", "gemini-helium").map { name ->
             val limit = when (name) {
                 "gemini-4-carbon" -> 32_768L
-                "gemini-4-hydrogen", "gemini-4-neon", "gemini-helium" -> 65_536L
-                else -> null
+                else -> 65_536L
             }
             val tier = when (name) {
                 "gemini-4-neon", "gemini-3.1-pro-preview" -> AccountTier.PRO
@@ -321,12 +338,15 @@ data class Catalog(val entries: List<CatalogEntry>, val usesDefaults: Boolean) {
             CatalogModel(
                 name = name,
                 outputLimit = limit,
-                continuationLimit = limit?.let { 1_048_576L },
+                continuationLimit = DEFAULT_CONTINUATION_LIMIT,
                 minimumTier = tier,
                 thinkingLevels = fallbackThinkingLevels(name),
                 requiresPaidPlan = requiresPaidPlan,
             )
         }
+
+        /** Total output ceiling (tokens) when upstream checkpoints are used to continue long answers. */
+        const val DEFAULT_CONTINUATION_LIMIT = 1_048_576L
 
         fun details(model: CatalogModel, protocol: ApiProtocol): JsonElement = when (protocol) {
             ApiProtocol.GEMINI -> objectOf("name" to value("models/${model.id}"), "baseModelId" to value(model.name),
@@ -334,7 +354,12 @@ data class Catalog(val entries: List<CatalogEntry>, val usesDefaults: Boolean) {
                 "inputTokenLimit" to value(model.inputLimit), "outputTokenLimit" to value(model.totalOutput),
                 "supportedGenerationMethods" to wireList(value("generateContent"), value("streamGenerateContent")))
             else -> objectOf("id" to value(model.id), "object" to value("model"), "created" to value(1_700_000_000),
-                "owned_by" to value("google-aistudio-playground"))
+                "owned_by" to value(when (model.prefix) {
+                    VertexModels.PREFIX -> "google-vertex-express"
+                    GeminiApiModels.PREFIX -> "google-aistudio-free"
+                    else -> "google-aistudio-playground"
+                }),
+                "context_length" to value(model.inputLimit), "max_output_tokens" to value(model.totalOutput))
         }
     }
 }
