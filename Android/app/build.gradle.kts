@@ -10,7 +10,7 @@ val releaseSigningValues = listOf("ANDROID_KEYSTORE_PATH", "ANDROID_KEYSTORE_PAS
     .associateWith { providers.environmentVariable(it).orNull }
 val devSigningValues = listOf("ANDROID_DEV_KEYSTORE_PATH", "ANDROID_DEV_KEYSTORE_PASSWORD", "ANDROID_DEV_KEY_ALIAS", "ANDROID_DEV_KEY_PASSWORD")
     .associateWith { providers.environmentVariable(it).orNull }
-val releaseRepository = providers.environmentVariable("GG_RELEASE_REPOSITORY").orElse("GoldenglowMeow/GGGateway")
+val releaseRepository = providers.environmentVariable("GG_RELEASE_REPOSITORY").orElse("120221393-dot/huixingqiao")
 
 // 网络代理内核 libbox 默认只打包 arm64-v8a（真机），x86_64 模拟器调试时传 -PproxyAbis=arm64-v8a,x86_64
 val proxyAbis = ((project.findProperty("proxyAbis") as String?) ?: "arm64-v8a")
@@ -26,8 +26,8 @@ android {
         applicationId = "com.gggateway.app"
         minSdk = 29
         targetSdk = 36
-        versionCode = 55
-        versionName = "0.3.42"
+        versionCode = 56
+        versionName = "0.3.43"
         resValue("string", "gg_release_repository", releaseRepository.get())
     }
 
