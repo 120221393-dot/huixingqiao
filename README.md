@@ -1,16 +1,23 @@
 <p align="center">
-  <img src=".github/assets/AppIconRounded.png" alt="GG Gateway" width="96" />
+  <img src="shared/assets/AppIcon.png" alt="汇星桥" width="96" />
 </p>
 
-<h1 align="center">GG Gateway</h1>
-
-<p align="center">
-  支持 iOS 与 Android 系统的 Google AI Studio 本地 API 网关
-</p>
+<h1 align="center">汇星桥</h1>
 
 <p align="center">
-  <strong>iOS 17.0+</strong> · <strong>Android 10+</strong> · <a href="LICENSE">GNU AGPL-3.0</a>
+  Android 本地多渠道大模型网关 · 汇星入桥，一路通到 Gemini
 </p>
+
+<p align="center">
+  <a href="https://github.com/120221393-dot/huixingqiao/releases/latest"><img src="https://img.shields.io/github/v/release/120221393-dot/huixingqiao?label=APK&color=4D1D78" alt="最新 APK"></a>
+  <a href="LICENSE">GNU AGPL-3.0</a>
+</p>
+
+> **下载最新 APK**：<https://github.com/120221393-dot/huixingqiao/releases/latest>（附件名 `GGGateway-Android-v<版本号>.apk`，与旧版同签名，直接覆盖安装）
+>
+> 本仓库基于 [GGGateway](https://github.com/GoldenglowMeow/GGGateway)（AGPL-3.0）修改：新增第四渠道 **Gemini API 免费 Key**（`ai-` 前缀，内置 RPM/TPM/RPD 限流与多 Key 轮询冷却）、四渠道界面与记录对齐、修复 Hysteria2 代理订阅、更名「汇星桥」并更换图标、内置更新源可配置并支持应用内下载安装、附 SillyTavern 扩展与 `release-kit/` 一键发版脚本。
+
+---
 
 GG Gateway 将手机本机的 Google AI Studio 网页登录态转换为标准的 **OpenAI / Gemini** 接口，支持本机、同局域网以及通过内置 Cloudflare Tunnel 的公网 HTTPS 调用。
 
