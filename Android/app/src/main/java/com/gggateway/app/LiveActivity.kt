@@ -46,6 +46,7 @@ internal fun liveStageLabel(record: InvocationRecord): String = when {
     record.livePhase == "answering" || record.answerChars > 0L -> "正在输出正文"
     record.livePhase == "tool" -> "调用工具中"
     record.livePhase == "thinking" || record.thoughtChars > 0L -> "模型思考中"
+    record.livePhase == "headers" -> "等待首段内容"
     else -> "等待上游响应"
 }
 
@@ -85,6 +86,7 @@ internal fun LiveActivityCard(
     val tone = when (stage) {
         "模型思考中" -> thinkingColor()
         "调用工具中" -> toolInputColor()
+        "等待首段内容" -> colors.tertiary
         else -> colors.primary
     }
     val pulse by rememberInfiniteTransition(label = "实时动态").animateFloat(
@@ -149,7 +151,8 @@ internal fun LiveActivityCard(
             Text(
                 when (stage) {
                     "调用工具中" -> "模型正在调用工具，等待下一段输出…"
-                    "等待上游响应" -> "已连接上游，等待第一段内容返回…"
+                    "等待首段内容" -> "已收到上游响应头，等待首段内容返回…"
+                    "等待上游响应" -> "已发出请求，正在等待上游响应头（尚未收到响应头）…"
                     else -> "等待模型输出…"
                 },
                 style = MaterialTheme.typography.bodySmall,

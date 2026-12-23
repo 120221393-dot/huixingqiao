@@ -1633,6 +1633,7 @@ private val InvocationEvent.timelineTitle: String
         "选中渠道" -> "选择渠道"
         "网页签名" -> "签名完成"
         "收到首包", "收到上游首段响应" -> "首段响应"
+        "收到响应头" -> "响应头"
         "长输出续写" -> "自动续写"
         "请求完成", "请求取消", "请求失败" -> "请求结束"
         else -> title
@@ -1661,7 +1662,7 @@ private fun timelineStyle(title: String): Pair<ImageVector, Color> {
         "重试" -> Icons.Outlined.Refresh to pendingAccountColor()
         "跳过账号", "模型冷却" -> BridgeIcons.Clock to pendingAccountColor()
         "签名完成", "网页签名" -> Icons.Outlined.Edit to colors.primary
-        "收到首包", "收到上游首段响应", "首段响应" -> BridgeIcons.Bolt to colors.primary
+        "收到首包", "收到上游首段响应", "收到响应头", "首段响应" -> BridgeIcons.Bolt to colors.primary
         "长输出续写", "自动续写" -> Icons.Outlined.Refresh to colors.primary
         "工具调用" -> Icons.Outlined.Build to colors.primary
         "搜索来源" -> Icons.Outlined.Search to colors.primary

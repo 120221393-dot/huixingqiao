@@ -191,8 +191,10 @@ class GeminiApiClient(
     private val logs: RuntimeLogStore,
     private val baseUrl: String = GLOBAL_BASE,
     connectTimeoutSeconds: Long = 15L,
-    private val headerTimeoutSeconds: Long = 75L,
-    private val streamIdleTimeoutSeconds: Long = 200L,
+    /** null = 使用设置里的「等待响应头」超时；测试可显式传入覆盖值。 */
+    private val headerTimeoutSeconds: Long? = null,
+    /** null = 使用设置里的「流空闲」超时；测试可显式传入覆盖值。 */
+    private val streamIdleTimeoutSeconds: Long? = null,
 ) {
     private class KeyRuntime {
         @Volatile var cooldownUntil: Long = 0L   // key-level cooldown (401/403 only)
@@ -221,7 +223,8 @@ class GeminiApiClient(
         .retryOnConnectionFailure(false)
         .connectTimeout(connectTimeoutSeconds, TimeUnit.SECONDS)
         .writeTimeout(60, TimeUnit.SECONDS)
-        .readTimeout(streamIdleTimeoutSeconds, TimeUnit.SECONDS)
+        // 读超时只作兜底：空闲判定由 readStream 的滑动看门狗按设置值执行（可调，最长 600s）。
+        .readTimeout(STREAM_READ_BACKSTOP_SECONDS, TimeUnit.SECONDS)
         .build()
 
     fun keys(): List<GeminiApiKey> = state.snapshot.geminiApiKeys.filter { it.key.isNotBlank() }
@@ -364,6 +367,9 @@ class GeminiApiClient(
             throw GatewayFailure(503, "尚未配置 Gemini API 免费 Key，请在「设置 → Gemini API 免费 Key」添加。")
         }
         val payload = JsonObject(body - "model").toString().toRequestBody(JSON_MEDIA)
+        val config = state.snapshot.config
+        val headerTimeout = headerTimeoutSeconds ?: config.headerTimeoutSeconds.toLong()
+        val idleTimeout = streamIdleTimeoutSeconds ?: config.streamIdleTimeoutSeconds.toLong()
         val routes = routes(keys, allKeys, base, System.currentTimeMillis())
         val attempts = minOf(routes.size, GEMINI_API_MAX_ROUTES_PER_REQUEST)
         var lastFailure: GatewayFailure? = null
@@ -403,9 +409,10 @@ class GeminiApiClient(
                 .build()
             val call = http.newCall(request)
             try {
-                val response = withTimeoutOrNull(headerTimeoutSeconds * 1_000L) { call.await() }
-                    ?: throw IOException("等待上游响应头超过 ${headerTimeoutSeconds}s")
+                val response = withTimeoutOrNull(headerTimeout * 1_000L) { call.await() }
+                    ?: throw IOException("等待上游响应头超时（${headerTimeout}s 内未收到响应头）")
                 response.use {
+                    trace.headersReceived(response.code)
                     if (!response.isSuccessful) {
                         val raw = runCatching { response.body?.string().orEmpty() }.getOrDefault("")
                         val message = geminiApiErrorMessage(raw, response.code)
@@ -416,7 +423,7 @@ class GeminiApiClient(
                         throw failure
                     }
                     markRouteSuccess(route)
-                    val totalTokens = readStream(call, response, trace, sink)
+                    val totalTokens = readStream(call, response, trace, sink, idleTimeout)
                     if (totalTokens < 0L) throw IOException("上游返回空流")
                     route.runtime.recordTokens(System.currentTimeMillis(), totalTokens)
                     return
@@ -435,7 +442,7 @@ class GeminiApiClient(
                 throw failure
             } catch (error: IOException) {
                 currentCoroutineContext().ensureActive()
-                if (emittedAny) throw GatewayFailure(502, "Gemini API 上游连接中断：${streamInterruptedText(error)}")
+                if (emittedAny) throw GatewayFailure(502, "Gemini API 上游连接中断：${streamInterruptedText(error, idleTimeout)}")
                 markRouteRetryable(route, System.currentTimeMillis(), 15_000L, error.toString())
                 trace.attemptFailed(route.keyLabel, "连接失败 · ${error.message.orEmpty().takeUtf16Safe(120)}")
                 logs.log("GeminiApi", "${route.keyLabel} 连接失败：${error.message ?: error.javaClass.simpleName}", LogLevel.WARN)
@@ -445,9 +452,9 @@ class GeminiApiClient(
         throw lastFailure ?: GatewayFailure(502, "Gemini API 免费层上游请求失败")
     }
 
-    private fun streamInterruptedText(error: IOException): String = when {
+    private fun streamInterruptedText(error: IOException, idleTimeoutSeconds: Long): String = when {
         error is SocketTimeoutException ->
-            "上游超过 ${streamIdleTimeoutSeconds}s 没有新内容（可能仍在思考或生成），连接已中断"
+            "生成中途超过 ${idleTimeoutSeconds}s 没有新内容（可能仍在思考或上游卡住），连接已中断"
         else -> error.message ?: error.javaClass.simpleName
     }
 
@@ -457,11 +464,12 @@ class GeminiApiClient(
         response: Response,
         trace: InvocationTrace,
         emit: suspend (GenerationChunk) -> Unit,
+        idleTimeoutSeconds: Long,
     ): Long {
         val source = response.body?.source() ?: return -1L
         var sawChunk = false
         var lastTotal = 0L
-        val idleNanos = TimeUnit.SECONDS.toNanos(streamIdleTimeoutSeconds)
+        val idleNanos = TimeUnit.SECONDS.toNanos(idleTimeoutSeconds)
         val lastContentAt = AtomicLong(System.nanoTime())
         val idleTimedOut = AtomicBoolean(false)
         return coroutineScope {
@@ -543,6 +551,9 @@ private const val GEMINI_API_RECOVERY_SUCCESSES = 8
 
 /** Upper bound of key routes tried inside one request. */
 private const val GEMINI_API_MAX_ROUTES_PER_REQUEST = 8
+
+/** OkHttp 读超时兜底（秒）；真正的流空闲超时由看门狗按设置值执行。 */
+private const val STREAM_READ_BACKSTOP_SECONDS = 600L
 
 /**
  * Per-(key × model) local quota state for the Gemini API free-tier channel. Enforces the three

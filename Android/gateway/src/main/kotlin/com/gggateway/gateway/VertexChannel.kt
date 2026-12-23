@@ -306,10 +306,10 @@ class VertexClient(
     private val usBase: String = US_REP_BASE,
     private val euBase: String = EU_REP_BASE,
     connectTimeoutSeconds: Long = 15L,
-    /** 等待上游响应头的上限：超时后按可重试失败换路由，不影响已建立的流。 */
-    private val headerTimeoutSeconds: Long = 75L,
-    /** 流式响应中「最后一次新内容」之后允许的最大静默时间（滑动计时，每来一块新内容重新计时）。 */
-    private val streamIdleTimeoutSeconds: Long = 200L,
+    /** 等待上游响应头的上限：超时后按可重试失败换路由，不影响已建立的流。null = 使用设置里的值。 */
+    private val headerTimeoutSeconds: Long? = null,
+    /** 流式响应中「最后一次新内容」之后允许的最大静默时间（滑动计时，每来一块新内容重新计时）。null = 使用设置里的值。 */
+    private val streamIdleTimeoutSeconds: Long? = null,
 ) {
     private class KeyRuntime {
         @Volatile var cooldownUntil: Long = 0L   // key-level cooldown (401/403 only)
@@ -366,8 +366,8 @@ class VertexClient(
         .connectTimeout(connectTimeoutSeconds, TimeUnit.SECONDS)
         .writeTimeout(60, TimeUnit.SECONDS)
         // Fallback socket read timeout; the authoritative idle timer is the sliding
-        // "no new content" watchdog inside readStream (resets on every emitted chunk).
-        .readTimeout(streamIdleTimeoutSeconds, TimeUnit.SECONDS)
+        // "no new content" watchdog inside readStream (resets on every emitted chunk, configured in settings).
+        .readTimeout(STREAM_READ_BACKSTOP_SECONDS, TimeUnit.SECONDS)
         .build()
 
     /** Configured keys (non-blank), newest last. */
@@ -535,6 +535,9 @@ class VertexClient(
             throw GatewayFailure(503, "尚未配置 Vertex Express API Key，请在「设置 → Vertex Express 渠道」添加。")
         }
         val payload = JsonObject(body - "model").toString().toRequestBody(JSON_MEDIA)
+        val config = state.snapshot.config
+        val headerTimeout = headerTimeoutSeconds ?: config.headerTimeoutSeconds.toLong()
+        val idleTimeout = streamIdleTimeoutSeconds ?: config.streamIdleTimeoutSeconds.toLong()
         val routes = routes(keys, allKeys, base, System.currentTimeMillis())
         val attempts = minOf(routes.size, VERTEX_MAX_ROUTES_PER_REQUEST)
         var lastFailure: GatewayFailure? = null
@@ -578,9 +581,10 @@ class VertexClient(
                 .build()
             val call = http.newCall(request)
             try {
-                val response = withTimeoutOrNull(headerTimeoutSeconds * 1_000L) { call.await() }
-                    ?: throw IOException("等待上游响应头超过 ${headerTimeoutSeconds}s")
+                val response = withTimeoutOrNull(headerTimeout * 1_000L) { call.await() }
+                    ?: throw IOException("等待上游响应头超时（${headerTimeout}s 内未收到响应头）")
                 response.use {
+                    trace.headersReceived(response.code)
                     if (!response.isSuccessful) {
                         val raw = runCatching { response.body?.string().orEmpty() }.getOrDefault("")
                         val message = vertexErrorMessage(raw, response.code)
@@ -593,7 +597,7 @@ class VertexClient(
                     markRouteSuccess(route)
                     // The upstream SSE endpoint is used for every request: non-stream clients get the
                     // chunks aggregated by ResponseConversion, and a stalled route fails over quickly.
-                    if (!readStream(call, response, trace, sink)) throw IOException("上游返回空流")
+                    if (!readStream(call, response, trace, sink, idleTimeout)) throw IOException("上游返回空流")
                     return
                 }
             } catch (cancelled: CancellationException) {
@@ -611,7 +615,7 @@ class VertexClient(
                 throw failure
             } catch (error: IOException) {
                 currentCoroutineContext().ensureActive()
-                if (emittedAny) throw GatewayFailure(502, "Vertex 上游连接中断：${streamInterruptedText(error)}")
+                if (emittedAny) throw GatewayFailure(502, "Vertex 上游连接中断：${streamInterruptedText(error, idleTimeout)}")
                 markRouteRetryable(route, System.currentTimeMillis(), 15_000L, error.toString())
                 trace.attemptFailed(route.keyLabel, "连接失败 · ${error.message.orEmpty().takeUtf16Safe(120)}")
                 logs.log("Vertex", "${route.region} · ${route.keyLabel} 连接失败：${error.message ?: error.javaClass.simpleName}", LogLevel.WARN)
@@ -622,9 +626,9 @@ class VertexClient(
     }
 
     /** Mid-stream failure text: a read timeout means "upstream went quiet", not "upstream is gone". */
-    private fun streamInterruptedText(error: IOException): String = when {
+    private fun streamInterruptedText(error: IOException, idleTimeoutSeconds: Long): String = when {
         error is SocketTimeoutException ->
-            "上游超过 ${streamIdleTimeoutSeconds}s 没有新内容（可能仍在思考或生成），连接已中断"
+            "生成中途超过 ${idleTimeoutSeconds}s 没有新内容（可能仍在思考或上游卡住），连接已中断"
         else -> error.message ?: error.javaClass.simpleName
     }
 
@@ -633,10 +637,11 @@ class VertexClient(
         response: Response,
         trace: InvocationTrace,
         emit: suspend (GenerationChunk) -> Unit,
+        idleTimeoutSeconds: Long,
     ): Boolean {
         val source = response.body?.source() ?: return false
         var sawChunk = false
-        val idleNanos = TimeUnit.SECONDS.toNanos(streamIdleTimeoutSeconds)
+        val idleNanos = TimeUnit.SECONDS.toNanos(idleTimeoutSeconds)
         val lastContentAt = AtomicLong(System.nanoTime())
         val idleTimedOut = AtomicBoolean(false)
         return coroutineScope {
@@ -718,6 +723,9 @@ private const val VERTEX_RECOVERY_SUCCESSES = 8
 
 /** Upper bound of (key × region) routes tried inside one request. */
 private const val VERTEX_MAX_ROUTES_PER_REQUEST = 8
+
+/** OkHttp 读超时兜底（秒）；真正的流空闲超时由看门狗按设置值执行。 */
+private const val STREAM_READ_BACKSTOP_SECONDS = 600L
 
 /** Converts one Vertex generateContent JSON response / SSE chunk into the gateway's common chunk shape. */
 internal fun parseVertexResponse(obj: JsonObject): GenerationChunk? {

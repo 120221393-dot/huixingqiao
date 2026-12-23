@@ -162,6 +162,12 @@ data class GatewayConfig(
     val autoRetry: Boolean = false,
     val retryCount: Int = 1,
     val retryIntervalMs: Int = 5_000,
+    /** 等待上游响应头的上限（秒）：适用于 ai- / ver- 渠道；超时后换路由重试。 */
+    val headerTimeoutSeconds: Int = 75,
+    /** 等待上游响应头的上限（秒）：适用于 rb- 渠道（Robin 首包通常更慢，默认更宽）。 */
+    val robinHeaderTimeoutSeconds: Int = 120,
+    /** 流式响应中最后一次新内容之后允许的最大静默时间（秒），适用于所有渠道。 */
+    val streamIdleTimeoutSeconds: Int = 200,
     val activeWebViews: Int = 2,
     val signerMode: SignerMode = SignerMode.WAA_BRIDGE,
     val retainInvocations: Boolean = true,
@@ -198,6 +204,9 @@ data class GatewayConfig(
             cloudflareTunnelToken = cleanedTunnel,
             cloudflareTunnelConnections = cloudflareTunnelConnections.coerceIn(1, 4),
             retryCount = retryCount.coerceIn(1, 5), retryIntervalMs = retryIntervalMs.coerceIn(0, 60_000),
+            headerTimeoutSeconds = headerTimeoutSeconds.coerceIn(15, 300),
+            robinHeaderTimeoutSeconds = robinHeaderTimeoutSeconds.coerceIn(30, 300),
+            streamIdleTimeoutSeconds = streamIdleTimeoutSeconds.coerceIn(30, 600),
             activeWebViews = activeWebViews.coerceIn(1, 4), invocationDays = invocationDays.coerceIn(1, 365),
             invocationLimitMB = invocationLimitMB.coerceIn(1, 1024),
             logDays = logDays.coerceIn(1, 365), logLimitMB = logLimitMB.coerceIn(1, 1024),

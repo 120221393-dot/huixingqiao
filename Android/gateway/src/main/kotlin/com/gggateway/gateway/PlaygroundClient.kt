@@ -368,7 +368,8 @@ class PlaygroundClient(
                                 "发起第 $attempt 次上游请求 account=[${account.label}] model=$model proofLen=${proof.length} sampleLen=${promptSample.length}",
                                 LogLevel.DEBUG,
                             )
-                            exchange(account, material, "GenerateContent", body.toString(), http, { eligible(account) }, diagnostics = diagnostics) { call, response ->
+                            exchange(account, material, "GenerateContent", body.toString(), http, { eligible(account) }, diagnostics = diagnostics,
+                                onHeaders = { trace.headersReceived(it.code) }) { call, response ->
                                 if (!response.isSuccessful) {
                                     val error = response.body?.byteStream()?.use { readBounded(it, 1024 * 1024) }.orEmpty()
                                     raw?.append(error)
@@ -617,7 +618,9 @@ class PlaygroundClient(
 
     private suspend fun <T> exchange(account: Account, session: SessionMaterial, endpoint: String, wire: String,
         client: OkHttpClient, canUse: () -> Boolean = { true }, allowDisabled: Boolean = false,
-        requireEnabled: Boolean = true, diagnostics: UpstreamDiagnostics? = null, process: suspend (Call, Response) -> T): T = withContext(Dispatchers.IO) {
+        requireEnabled: Boolean = true, diagnostics: UpstreamDiagnostics? = null,
+        onHeaders: ((Response) -> Unit)? = null,
+        process: suspend (Call, Response) -> T): T = withContext(Dispatchers.IO) {
         ensureEnabled(requireEnabled)
         val latestAccount = currentAccount(account, allowDisabled) ?: throw AccountUnavailable()
         if (!canUse()) throw AccountUnavailable()
@@ -645,6 +648,7 @@ class PlaygroundClient(
             val response = await(call)
             response.use {
                 ensureCallActive(call, account, allowDisabled, requireEnabled)
+                runCatching { onHeaders?.invoke(it) }
                 process(call, it).also { ensureCallActive(call, account, allowDisabled, requireEnabled) }
             }
         } catch (error: Exception) {

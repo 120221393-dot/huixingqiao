@@ -225,6 +225,19 @@ internal class InvocationTrace(
 
     fun skipped(accountLabel: String, reason: String) = event("跳过账号", "$accountLabel · $reason")
 
+    /**
+     * The upstream actually replied with HTTP response headers. Until this fires the live card must not
+     * claim the upstream is connected — the request may still be in DNS / TCP / TLS / waiting for headers.
+     */
+    fun headersReceived(status: Int) {
+        if (record.ttftMs != null) return
+        update { current ->
+            if (current.livePhase == "waiting" || current.livePhase == "headers") current.copy(livePhase = "headers")
+            else current
+        }
+        event("收到响应头", "HTTP $status")
+    }
+
     fun attemptFailed(accountLabel: String, message: String) = event("上游尝试失败", "$accountLabel · $message")
 
     fun cooledDown(accountLabel: String, model: String, recoveryTime: String) =

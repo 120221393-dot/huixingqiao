@@ -61,4 +61,35 @@ class LivePreviewTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test fun headersReceivedMovesLivePhaseBeforeFirstContent() = runBlocking {
+        val dir = Files.createTempDirectory("gg-live-headers").toFile()
+        try {
+            val store = InvocationStore(dir) { GatewayConfig(retainInvocations = true) }
+            var now = 0L
+            val trace = InvocationTrace(
+                store,
+                InvocationRecord(status = InvocationStatus.ACTIVE, livePhase = "waiting", delivery = "SSE"),
+                clockMs = { now },
+            )
+            now += 150
+            trace.headersReceived(200)
+            var live = store.visible.value.getValue(trace.record.id)
+            assertEquals("headers", live.livePhase)
+            assertTrue(live.events.any { it.title == "收到响应头" && it.detail == "HTTP 200" })
+
+            now += 150
+            trace.observe(GenerationChunk(parts = listOf(objectOf("text" to value("hi")))))
+            live = store.visible.value.getValue(trace.record.id)
+            assertEquals("answering", live.livePhase)
+
+            // A continuation round sends another response header; the live phase must stay on the answer.
+            now += 150
+            trace.headersReceived(200)
+            live = store.visible.value.getValue(trace.record.id)
+            assertEquals("answering", live.livePhase)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

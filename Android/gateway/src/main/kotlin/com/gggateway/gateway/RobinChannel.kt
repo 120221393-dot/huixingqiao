@@ -332,8 +332,10 @@ class RobinClient(
     private val origin: String = ROBIN_ORIGIN,
     private val tokenUrl: String = RobinOAuth.TOKEN_URL,
     private val userInfoUrl: String = RobinOAuth.USERINFO_URL,
-    private val headerTimeoutSeconds: Long = 120L,
-    private val streamIdleTimeoutSeconds: Long = 200L,
+    /** null = 使用设置里的「Robin 等待响应头」超时；测试可显式传入覆盖值。 */
+    private val headerTimeoutSeconds: Long? = null,
+    /** null = 使用设置里的「流空闲」超时；测试可显式传入覆盖值。 */
+    private val streamIdleTimeoutSeconds: Long? = null,
 ) {
     private class AccountRuntime {
         @Volatile var cooldownUntil: Long = 0L
@@ -356,11 +358,8 @@ class RobinClient(
         .retryOnConnectionFailure(false)
         .connectTimeout(15, TimeUnit.SECONDS)
         .writeTimeout(60, TimeUnit.SECONDS)
-        .readTimeout(headerTimeoutSeconds, TimeUnit.SECONDS)
+        .readTimeout(ROBIN_READ_BACKSTOP_SECONDS, TimeUnit.SECONDS)
         .protocols(listOf(okhttp3.Protocol.HTTP_2, okhttp3.Protocol.HTTP_1_1))
-        .build()
-    private val streamHttp: OkHttpClient = http.newBuilder()
-        .readTimeout(streamIdleTimeoutSeconds, TimeUnit.SECONDS)
         .build()
 
     private fun runtimeOf(id: String): AccountRuntime = runtime.getOrPut(id) { AccountRuntime() }
@@ -590,6 +589,9 @@ class RobinClient(
         }
         val (prompt, system) = buildRobinPrompt(body)
         if (prompt.isBlank()) throw GatewayFailure(400, "Robin 渠道仅支持文本内容。")
+        val config = state.snapshot.config
+        val headerTimeout = headerTimeoutSeconds ?: config.robinHeaderTimeoutSeconds.toLong()
+        val idleTimeout = streamIdleTimeoutSeconds ?: config.streamIdleTimeoutSeconds.toLong()
         val thinking = robinThinkingLevel(modelSpec, body)
         // Upstream never reports token counts; estimate like Robin2API (bytes / 4) so records/API usage are populated.
         val inputTokens = estimateRobinTokens(if (system.isEmpty()) prompt else "$system\n\n$prompt")
@@ -621,7 +623,8 @@ class RobinClient(
             logs.log("Robin", "${spec.requestId} → $label · ${spec.model.id}，第 ${attemptIndex + 1} 条路由", LogLevel.DEBUG)
             val sink: suspend (GenerationChunk) -> Unit = { chunk -> emittedAny = true; emit(chunk) }
             try {
-                attempt(account, rt, modelSpec, prompt, system, thinking, inputTokens, spec.requestId, trace, sink)
+                attempt(account, rt, modelSpec, prompt, system, thinking, inputTokens, spec.requestId, trace, sink,
+                    headerTimeout, idleTimeout)
                 rt.cooldownUntil = 0L
                 rt.lastError = ""
                 return
@@ -652,7 +655,7 @@ class RobinClient(
                 trace.attemptFailed(label, failure.message.orEmpty().takeUtf16Safe(120))
             } catch (error: IOException) {
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
-                val detail = if (error is SocketTimeoutException) "上游超过 ${streamIdleTimeoutSeconds}s 没有新内容，连接已中断" else error.message ?: error.javaClass.simpleName
+                val detail = if (error is SocketTimeoutException) "生成中途超过 ${idleTimeout}s 没有新内容（可能仍在思考或上游卡住），连接已中断" else error.message ?: error.javaClass.simpleName
                 if (emittedAny) throw GatewayFailure(502, "Robin 上游连接中断：$detail")
                 rt.errors++
                 rt.cooldownUntil = System.currentTimeMillis() + 15_000L
@@ -677,6 +680,8 @@ class RobinClient(
         requestId: String,
         trace: InvocationTrace,
         emit: suspend (GenerationChunk) -> Unit,
+        headerTimeout: Long,
+        idleTimeout: Long,
     ) {
         var token = ensureToken(account, force = false)
         var refreshed = false
@@ -696,9 +701,10 @@ class RobinClient(
                 .header("User-Agent", RobinWire.USER_AGENT)
                 .post(wire.toRequestBody(GRPC_MEDIA_TYPE))
                 .build()
-            val call = streamHttp.newCall(request)
-            val response = withTimeoutOrNull(headerTimeoutSeconds * 1000L) { call.awaitRobin() }
-                ?: throw IOException("等待 Robin 上游响应头超过 ${headerTimeoutSeconds}s")
+            val call = http.newBuilder().readTimeout(idleTimeout, TimeUnit.SECONDS).build().newCall(request)
+            val response = withTimeoutOrNull(headerTimeout * 1000L) { call.awaitRobin() }
+                ?: throw IOException("等待 Robin 上游响应头超时（${headerTimeout}s 内未收到响应头）")
+            trace.headersReceived(response.code)
             try {
                 val status = response.grpcStatus()
                 val message = response.grpcMessage()
@@ -929,6 +935,9 @@ class RobinClient(
         private val GRPC_MEDIA_TYPE = "application/grpc".toMediaType()
     }
 }
+
+/** OkHttp 读超时兜底（秒）；流超时按请求用「流空闲」设置值重建客户端。 */
+private const val ROBIN_READ_BACKSTOP_SECONDS = 600L
 
 /**
  * Token estimate for the Robin channel (upstream does not report usage).

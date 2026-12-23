@@ -174,7 +174,7 @@ data class InvocationRecord(
     val channel: String = "",
     /** Reference list-price estimate in USD for Vertex Express records (not a bill). */
     val estimatedUsd: Double? = null,
-    /** Live stage while ACTIVE: "waiting" | "thinking" | "tool" | "answering"; cleared once finished. */
+    /** Live stage while ACTIVE: "waiting" | "headers" | "thinking" | "tool" | "answering"; cleared once finished. */
     val livePhase: String = "",
     /** Latest tail (max 1600 chars) of the model's thinking stream, kept as a preview after finishing. */
     val thoughtPreview: String = "",

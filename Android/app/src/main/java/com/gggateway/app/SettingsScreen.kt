@@ -638,7 +638,7 @@ internal fun SettingsSigningRetryScreen(runtime: BridgeRuntime, config: GatewayC
             }
         }
 
-        settingsSection("自动重试", "启用后，上游高负载或临时限流时，在输出前用同一账号重试。") {
+        settingsSection("自动重试", "仅对 Playground（pg-）渠道生效：上游高负载或临时限流时，在输出前用同一账号重试。ai- / ver- / rb- 不读取此开关，它们在超时、429 或 5xx 时会自动冷却并切换 Key 或账号。") {
             ToggleSetting("启用自动重试", config.autoRetry) { enabled ->
                 save { it.copy(autoRetry = enabled) }
             }
@@ -650,6 +650,19 @@ internal fun SettingsSigningRetryScreen(runtime: BridgeRuntime, config: GatewayC
                     save { it.copy(retryIntervalMs = ms) }
                 }
             }
+        }
+
+        settingsSection("上游超时", "控制请求在“等待响应头”和“生成中途”两个阶段最多等多久；改动对之后的请求生效。") {
+            NumberSetting("等待响应头（ai / ver）", config.headerTimeoutSeconds, 15..300, unit = "秒", step = 5) { seconds ->
+                save { it.copy(headerTimeoutSeconds = seconds) }
+            }
+            NumberSetting("等待响应头（rb）", config.robinHeaderTimeoutSeconds, 30..300, unit = "秒", step = 5) { seconds ->
+                save { it.copy(robinHeaderTimeoutSeconds = seconds) }
+            }
+            NumberSetting("流空闲断开", config.streamIdleTimeoutSeconds, 30..600, unit = "秒", step = 10) { seconds ->
+                save { it.copy(streamIdleTimeoutSeconds = seconds) }
+            }
+            SettingsDescription("等待响应头：请求发出后超过该时间仍未收到上游响应头，就判本次尝试超时并换下一个 Key/账号（ai- / ver- 默认 75 秒，rb- 默认 120 秒）。流空闲断开：开始输出后超过该时间没有新内容就断开（默认 200 秒）。记录详情时间线里「收到响应头」表示上游真的已应答，之前的「等待上游响应」只代表请求已发出。")
         }
     }
 }
