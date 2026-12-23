@@ -591,6 +591,8 @@ class RobinClient(
         val (prompt, system) = buildRobinPrompt(body)
         if (prompt.isBlank()) throw GatewayFailure(400, "Robin 渠道仅支持文本内容。")
         val thinking = robinThinkingLevel(modelSpec, body)
+        // Upstream never reports token counts; estimate like Robin2API (bytes / 4) so records/API usage are populated.
+        val inputTokens = estimateRobinTokens(if (system.isEmpty()) prompt else "$system\n\n$prompt")
         val start = Math.floorMod(cursor.getAndIncrement(), eligible.size)
         val ordered = (eligible.drop(start) + eligible.take(start))
             .sortedBy { runtimeOf(it.id).cooldownUntil }
@@ -619,7 +621,7 @@ class RobinClient(
             logs.log("Robin", "${spec.requestId} → $label · ${spec.model.id}，第 ${attemptIndex + 1} 条路由", LogLevel.DEBUG)
             val sink: suspend (GenerationChunk) -> Unit = { chunk -> emittedAny = true; emit(chunk) }
             try {
-                attempt(account, rt, modelSpec, prompt, system, thinking, spec.requestId, trace, sink)
+                attempt(account, rt, modelSpec, prompt, system, thinking, inputTokens, spec.requestId, trace, sink)
                 rt.cooldownUntil = 0L
                 rt.lastError = ""
                 return
@@ -671,6 +673,7 @@ class RobinClient(
         prompt: String,
         system: String,
         thinking: Int,
+        inputTokens: Long,
         requestId: String,
         trace: InvocationTrace,
         emit: suspend (GenerationChunk) -> Unit,
@@ -875,7 +878,9 @@ class RobinClient(
                 }
                 if (quotaDepleted && !emitted) throw RetryableFailure(429, "该模型额度已用尽（降级标记）", usageLimit = true)
                 if (!emitted) throw RetryableFailure(502, "Robin 上游返回了空响应")
-                val finish = GenerationChunk(finish = "STOP", responseId = conversationId.takeIf(String::isNotBlank))
+                val outputTokens = estimateRobinTokens(rawSeen)
+                val usage = Usage(input = inputTokens, output = outputTokens, total = Usage.count(inputTokens, outputTokens))
+                val finish = GenerationChunk(finish = "STOP", usage = usage, responseId = conversationId.takeIf(String::isNotBlank))
                 trace.observe(finish)
                 emit(finish)
                 if (conversationId.isNotBlank()) {
@@ -923,6 +928,15 @@ class RobinClient(
         private const val COMPLETE_DRAIN_GRACE_MS = 800L
         private val GRPC_MEDIA_TYPE = "application/grpc".toMediaType()
     }
+}
+
+/**
+ * Token estimate for the Robin channel (upstream does not report usage).
+ * Mirrors Robin2API's estimateTokens: UTF-8 byte length / 4, rounded up, 0 for empty text.
+ */
+internal fun estimateRobinTokens(text: String): Long {
+    if (text.isEmpty()) return 0L
+    return ((text.toByteArray(Charsets.UTF_8).size + 3) / 4).coerceAtLeast(1).toLong()
 }
 
 private fun Response.grpcStatus(): Int? =

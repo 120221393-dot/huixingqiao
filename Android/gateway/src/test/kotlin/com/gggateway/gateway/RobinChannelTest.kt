@@ -32,6 +32,14 @@ import kotlin.test.assertTrue
 
 class RobinChannelTest {
 
+    @Test fun tokenEstimateMatchesBytesOverFour() {
+        assertEquals(0L, estimateRobinTokens(""))
+        assertEquals(1L, estimateRobinTokens("hi"))
+        assertEquals(2L, estimateRobinTokens("Hello"))
+        assertEquals(2L, estimateRobinTokens("你好"))
+        assertEquals(1L, estimateRobinTokens("汇"))
+    }
+
     @Test fun catalogResolvesModelsAliasesAndTierRules() {
         val auto = RobinModels.resolve("rb-gemini-auto")
         assertNotNull(auto)
@@ -222,12 +230,17 @@ class RobinChannelTest {
             assertContains(reply.body(), "Hel")
             assertContains(reply.body(), "lo")
             assertContains(reply.body(), "\"finish_reason\":\"stop\"")
+            assertContains(reply.body(), "\"prompt_tokens\":1", message = "Robin response carries estimated prompt tokens")
+            assertContains(reply.body(), "\"completion_tokens\":2", message = "Robin response carries estimated completion tokens")
             withTimeout(5000) { service.invocations.revision.first { it >= 1L } }
             val record = service.invocations.query(0).single()
             assertEquals(InvocationStatus.SUCCESS, record.status)
             assertEquals(RobinModels.CHANNEL, record.channel)
             assertEquals("rb-gemini-4-neon", record.upstreamModel)
             assertEquals("Bearer access-1", server.authorization.last())
+            assertEquals(estimateRobinTokens("hi"), record.inputTokens, "input tokens are estimated from the prompt")
+            assertEquals(estimateRobinTokens("Hello"), record.outputTokens, "output tokens are estimated from the answer")
+            assertEquals(record.inputTokens!! + record.outputTokens!!, record.totalTokens)
             val sentFrames = RobinGrpcDecoder().feed(server.processBody.single())
             assertEquals(3, sentFrames.size)
             val template = RobinWire.parse(
