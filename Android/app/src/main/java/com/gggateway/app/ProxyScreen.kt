@@ -21,6 +21,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -61,6 +62,7 @@ internal fun ProxyScreen() {
     val toast = LocalToast.current
     val scope = rememberCoroutineScope()
     val settings by ProxyStore.state.collectAsStateWithLifecycle()
+    val subscriptions by ProxyStore.subscriptions.collectAsStateWithLifecycle()
     val running by ProxyVpnState.running.collectAsStateWithLifecycle()
     val connecting by ProxyVpnState.connecting.collectAsStateWithLifecycle()
     val serviceError by ProxyVpnState.error.collectAsStateWithLifecycle()
@@ -71,8 +73,11 @@ internal fun ProxyScreen() {
     val tunnelTesting by ProxyLatency.tunnelTesting.collectAsStateWithLifecycle()
     val colors = MaterialTheme.colorScheme
 
-    var url by rememberSaveable { mutableStateOf(settings.subscriptionUrl) }
+    var url by rememberSaveable { mutableStateOf("") }
+    var subName by rememberSaveable { mutableStateOf("") }
     var importing by remember { mutableStateOf(false) }
+    var busyId by remember { mutableStateOf("") }
+    var pendingDelete by remember { mutableStateOf<ProxySettings?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
     var messageError by remember { mutableStateOf(false) }
 
@@ -105,6 +110,65 @@ internal fun ProxyScreen() {
 
     fun measureAll() {
         scope.launch { ProxyLatency.measureAll(settings.nodes) }
+    }
+
+    // 订阅操作统一的结果说明。
+    fun summary(sub: ProxySubscriptionContent): String = buildString {
+        append("${sub.nodes.size} 个节点")
+        if (sub.infoNodesSkipped > 0) append("（跳过 ${sub.infoNodesSkipped} 条流量/官网等信息节点）")
+        if (sub.rules.isNotEmpty()) {
+            append(" · ${sub.groups.size} 个策略组 · ${sub.rules.size} 条规则，已启用规则分流")
+            if (sub.unsupportedRules > 0) append("（${sub.unsupportedRules} 条暂不支持的规则已忽略）")
+        } else {
+            append(" · 订阅不含分流规则，将使用全局模式")
+        }
+    }
+
+    fun displayName(value: ProxySettings): String = value.name.ifBlank { "未命名订阅" }
+
+    // 切换到另一个订阅：清掉旧订阅的测速结果，已连接时自动重连。
+    fun useSubscription(target: ProxySettings) {
+        if (target.id == settings.id) return
+        ProxyStore.activate(target.id)
+        ProxyLatency.prune(emptySet())
+        message = "已切换到订阅「${displayName(target)}」"
+        messageError = false
+        restartIfRunning()
+        scope.launch { ProxyLatency.measureAll(target.nodes) }
+    }
+
+    fun updateSubscription(target: ProxySettings) {
+        val cleanUrl = target.subscriptionUrl.trim()
+        message = null
+        messageError = false
+        if (cleanUrl.isEmpty()) {
+            message = "「${displayName(target)}」没有保存订阅链接，请删除后重新添加"
+            messageError = true
+            return
+        }
+        busyId = target.id
+        val targetId = target.id
+        scope.launch {
+            try {
+                val content = ProxySubscription.fetch(cleanUrl)
+                val sub = withContext(Dispatchers.Default) { ProxyConfig.parseSubscription(content) }
+                ProxyStore.updateSubscription(targetId, sub)
+                val nameNow = ProxyStore.subscriptions.value.firstOrNull { it.id == targetId }?.let { displayName(it) }.orEmpty()
+                message = "已更新「${nameNow.ifBlank { "未命名订阅" }}」：${summary(sub)}"
+                messageError = false
+                if (ProxyStore.state.value.id == targetId) {
+                    // 正在使用的订阅更新了节点：清空旧测速结果并自动重测；已连接则重载配置。
+                    ProxyLatency.prune(emptySet())
+                    restartIfRunning()
+                    ProxyLatency.measureAll(sub.nodes)
+                }
+            } catch (error: Exception) {
+                message = "更新「${displayName(target)}」失败：${error.message ?: error.javaClass.simpleName}"
+                messageError = true
+            } finally {
+                busyId = ""
+            }
+        }
     }
 
     // 连上后测一次隧道延迟，断开后清空。
@@ -224,21 +288,58 @@ internal fun ProxyScreen() {
 
         item {
             GatewayCard {
-                Text("订阅", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text("订阅（${subscriptions.size}）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    if (subscriptions.isNotEmpty()) {
+                        Text("各自独立保存 · 同一时刻只用一个", style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
+                    }
+                }
+                if (subscriptions.isEmpty()) {
+                    Text(
+                        "还没有订阅。添加后可同时保存多个订阅（机场），需要时在列表里切换使用。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant,
+                    )
+                }
+                subscriptions.forEach { s ->
+                    SubscriptionItem(
+                        item = s,
+                        active = s.id == settings.id,
+                        busy = busyId == s.id,
+                        enabled = !importing && busyId.isEmpty(),
+                        onUse = { useSubscription(s) },
+                        onUpdate = { updateSubscription(s) },
+                        onDelete = { pendingDelete = s },
+                    )
+                }
+                OutlinedTextField(
+                    value = subName,
+                    onValueChange = { subName = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("订阅名称（可选）") },
+                    placeholder = { Text("留空则用订阅域名命名") },
+                    singleLine = true,
+                    enabled = !importing && busyId.isEmpty(),
+                )
                 OutlinedTextField(
                     value = url,
                     onValueChange = { url = it },
                     modifier = Modifier.fillMaxWidth(),
-                    label = { Text("Clash 订阅链接") },
+                    label = { Text("新的 Clash 订阅链接") },
                     placeholder = { Text("https://example.com/subscribe?token=…") },
                     singleLine = true,
-                    enabled = !importing,
+                    enabled = !importing && busyId.isEmpty(),
                 )
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
                         onClick = {
                             val target = url.trim()
                             if (target.isEmpty()) return@Button
+                            val preferredName = subName.trim()
                             importing = true
                             message = null
                             messageError = false
@@ -246,19 +347,13 @@ internal fun ProxyScreen() {
                                 try {
                                     val content = ProxySubscription.fetch(target)
                                     val sub = withContext(Dispatchers.Default) { ProxyConfig.parseSubscription(content) }
-                                    ProxyStore.saveSubscription(target, sub)
-                                    ProxyLatency.prune(sub.nodes.map { it.tag }.toSet())
-                                    message = buildString {
-                                        append("已导入 ${sub.nodes.size} 个节点")
-                                        if (sub.infoNodesSkipped > 0) append("（跳过 ${sub.infoNodesSkipped} 条流量/官网等信息节点）")
-                                        if (sub.rules.isNotEmpty()) {
-                                            append(" · ${sub.groups.size} 个策略组 · ${sub.rules.size} 条规则，已启用规则分流")
-                                            if (sub.unsupportedRules > 0) append("（${sub.unsupportedRules} 条暂不支持的规则已忽略）")
-                                        } else {
-                                            append(" · 订阅不含分流规则，将使用全局模式")
-                                        }
-                                    }
+                                    val added = ProxyStore.addSubscription(target, sub, preferredName)
+                                    url = ""
+                                    subName = ""
+                                    message = "已添加订阅「${displayName(added)}」：${summary(sub)}"
                                     messageError = false
+                                    // 新添加的订阅会立即成为当前订阅：清空旧测速结果、已连接则重载配置。
+                                    ProxyLatency.prune(emptySet())
                                     restartIfRunning()
                                     ProxyLatency.measureAll(sub.nodes)
                                 } catch (error: Exception) {
@@ -269,18 +364,18 @@ internal fun ProxyScreen() {
                                 }
                             }
                         },
-                        enabled = !importing && url.isNotBlank(),
+                        enabled = !importing && busyId.isEmpty() && url.isNotBlank(),
                         shape = MaterialTheme.shapes.medium,
                     ) {
                         if (importing) {
                             CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp, color = colors.onPrimary)
-                            Text("导入中…", Modifier.padding(start = 6.dp))
+                            Text("添加中…", Modifier.padding(start = 6.dp))
                         } else {
-                            Text(if (settings.nodes.isEmpty()) "导入订阅" else "更新订阅")
+                            Text("添加订阅")
                         }
                     }
                     Text(
-                        "支持 Clash YAML：ss / vmess / vless / trojan / hysteria2 等协议；会解析订阅里的策略组、分流规则与 DNS（默认规则模式）。",
+                        "支持 Clash YAML：ss / vmess / vless / trojan / hysteria2 等协议；解析策略组、分流规则与 DNS（默认规则模式）。每个订阅的节点、规则、模式与节点选择各自保存，添加后立即切换为当前订阅；链接重复会更新原订阅。",
                         style = MaterialTheme.typography.labelSmall,
                         color = colors.onSurfaceVariant,
                         modifier = Modifier.weight(1f),
@@ -288,16 +383,6 @@ internal fun ProxyScreen() {
                 }
                 message?.let {
                     Text(it, style = MaterialTheme.typography.bodySmall, color = if (messageError) colors.error else colors.primary)
-                }
-                if (settings.nodes.isNotEmpty()) {
-                    val updated = remember(settings.updatedAt) {
-                        if (settings.updatedAt <= 0L) "" else SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(settings.updatedAt))
-                    }
-                    Text(
-                        "共 ${settings.nodes.size} 个节点" + if (updated.isNotBlank()) " · 更新于 $updated" else "",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.onSurfaceVariant,
-                    )
                 }
             }
         }
@@ -440,6 +525,155 @@ internal fun ProxyScreen() {
                     color = colors.outline,
                     modifier = Modifier.padding(horizontal = 2.dp),
                 )
+            }
+        }
+    }
+
+    pendingDelete?.let { target ->
+        val rest = subscriptions.count { it.id != target.id }
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = { Text("删除订阅「${displayName(target)}」？") },
+            text = {
+                Text(
+                    when {
+                        target.id != settings.id -> "只删除本机保存的这个订阅（${target.nodes.size} 个节点），不影响其它订阅。"
+                        rest > 0 -> "这是当前正在使用的订阅。删除后会改用剩下的第一个订阅；代理已连接时会自动重连。"
+                        else -> "这是当前唯一在用的订阅，删除后会断开代理连接。"
+                    },
+                )
+            },
+            dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text("取消") } },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val wasActive = target.id == settings.id
+                        pendingDelete = null
+                        ProxyStore.removeSubscription(target.id)
+                        val now = ProxyStore.state.value
+                        message = "已删除订阅「${displayName(target)}」"
+                        messageError = false
+                        if (wasActive) {
+                            ProxyLatency.prune(emptySet())
+                            if (now.nodes.isNotEmpty()) {
+                                restartIfRunning()
+                                scope.launch { ProxyLatency.measureAll(now.nodes) }
+                            } else if (running || connecting) {
+                                disconnect()
+                            }
+                        }
+                    },
+                ) { Text("删除", color = colors.error) }
+            },
+        )
+    }
+}
+
+@Composable
+private fun SubscriptionItem(
+    item: ProxySettings,
+    active: Boolean,
+    busy: Boolean,
+    enabled: Boolean,
+    onUse: () -> Unit,
+    onUpdate: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val updated = remember(item.updatedAt) {
+        if (item.updatedAt <= 0L) "" else SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(item.updatedAt))
+    }
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.medium,
+        color = if (active) colors.primaryContainer.copy(alpha = 0.45f) else colors.surface,
+        border = BorderStroke(1.dp, if (active) colors.primary.copy(alpha = 0.5f) else colors.outlineVariant),
+    ) {
+        Column(
+            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    if (active) Icons.Outlined.CheckCircle else BridgeIcons.Globe,
+                    contentDescription = null,
+                    modifier = Modifier.size(17.dp),
+                    tint = if (active) colors.primary else colors.outline,
+                )
+                Text(
+                    item.name.ifBlank { "未命名订阅" },
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (active) {
+                    Text(
+                        "使用中",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.primary,
+                    )
+                }
+            }
+            Text(
+                "${item.nodes.size} 个节点" +
+                    (if (updated.isNotBlank()) " · 更新于 $updated" else "") +
+                    " · " + (if (item.effectiveMode == ProxyMode.RULE) "规则分流" else "全局代理"),
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (item.subscriptionUrl.isNotBlank()) {
+                Text(
+                    item.subscriptionUrl,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.outline,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (!active) {
+                    TextButton(
+                        onClick = onUse,
+                        enabled = enabled,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    ) { Text("切换使用", style = MaterialTheme.typography.labelMedium) }
+                }
+                TextButton(
+                    onClick = onUpdate,
+                    enabled = enabled && !busy,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                ) {
+                    if (busy) {
+                        CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 2.dp)
+                        Text("更新中…", Modifier.padding(start = 5.dp), style = MaterialTheme.typography.labelMedium)
+                    } else {
+                        Text("更新", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+                TextButton(
+                    onClick = onDelete,
+                    enabled = enabled && !busy,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                ) {
+                    Text(
+                        "删除",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.error.copy(alpha = if (enabled && !busy) 1f else 0.38f),
+                    )
+                }
             }
         }
     }
