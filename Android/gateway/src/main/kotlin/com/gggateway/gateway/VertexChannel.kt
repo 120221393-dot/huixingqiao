@@ -122,13 +122,21 @@ object VertexModels {
     const val CHANNEL = "vertex"
     const val DISPLAY_CHANNEL = "Vertex Express"
 
-    /** Verified Express Mode models; any other `ver-<name>` is also passed through to the upstream as-is. */
+    /** Verified Express Mode text chat models; any other `ver-<name>` is also passed through to the upstream as-is. */
     val NAMES: List<String> = listOf(
+        "gemini-helium",
+        "gemini-4-neon",
+        "gemini-4-hydrogen",
+        "gemini-4-carbon",
+        "gemini-4-argon",
+        "gemini-3.8-flash",
+        "gemini-3.7-flash",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-pro-preview",
         "gemini-3.1-flash-lite",
         "gemini-3-flash-preview",
-        "gemini-3.1-pro-preview",
-        "gemini-4-argon",
-        "gemini-4-carbon",
     )
 
     private const val INPUT_LIMIT = 1_048_576L
@@ -179,13 +187,14 @@ object VertexModels {
         return when (name) {
             "gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-flash-image" ->
                 VertexQuota(10, 10, "官方 Express 速率表：10 次/分钟")
-            "gemini-3-flash-preview" ->
+            "gemini-3-flash-preview", "gemini-3.8-flash", "gemini-3.7-flash",
+            "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite" ->
                 VertexQuota(10, null, "官方标注 Dynamic（未给数字）；本地按 10 次/分钟轮询")
             "gemini-3.1-pro-preview" ->
                 VertexQuota(2, null, "官方标注 Dynamic（未给数字）；本地按 2 次/分钟轮询")
             "gemini-3.1-flash-lite" ->
                 VertexQuota(10, null, "官方 Express 速率表未列出；本地按 10 次/分钟轮询")
-            "gemini-4-argon", "gemini-4-carbon" ->
+            "gemini-4-argon", "gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-helium" ->
                 VertexQuota(3, null, "官方 Express 速率表未列出；本地按 3 次/分钟轮询")
             else ->
                 VertexQuota(5, null, "未收录模型；本地按 5 次/分钟轮询")

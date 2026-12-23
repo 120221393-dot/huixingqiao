@@ -187,7 +187,7 @@ data class Catalog(
                     listOf("MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH")
                 lower == "gemini-4-hydrogen" || lower == "gemini-4-neon" ->
                     listOf("LOW", "MEDIUM", "HIGH", "XHIGH")
-                lower in setOf("gemini-3-flash-preview", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.6-flash") ->
+                lower in setOf("gemini-3-flash-preview", "gemini-3.1-flash-lite", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.6-flash") ->
                     listOf("MINIMAL", "LOW", "MEDIUM", "HIGH")
                 lower.startsWith("gemini-3") || lower.startsWith("gemini-4") ->
                     listOf("LOW", "MEDIUM", "HIGH")
@@ -323,8 +323,8 @@ data class Catalog(
         }
 
         private val builtIn = listOf("gemini-3-flash-preview", "gemini-3.1-flash-lite", "gemini-3.1-pro-preview",
-            "gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash", "gemini-4-carbon",
-            "gemini-4-hydrogen", "gemini-4-neon", "gemini-helium").map { name ->
+            "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash",
+            "gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon", "gemini-helium").map { name ->
             val limit = when (name) {
                 "gemini-4-carbon" -> 32_768L
                 else -> 65_536L
