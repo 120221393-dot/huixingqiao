@@ -238,11 +238,17 @@ internal class ProxyVpnService : VpnService(), PlatformInterface, CommandServerH
         startAsForeground("正在连接代理…")
         ProxyVpnState.connecting.value = true
         ProxyVpnState.error.value = null
-        scope.launch {
+        // 启动路径不共用 Dispatchers.IO：节点测速 / 隧道延迟测量也在 IO 上跑，大订阅测速时
+        // IO 线程池可能排队，导致这里迟迟拿不到线程、界面一直停在「正在连接…」。
+        scope.launch(Dispatchers.Default) {
             try {
                 val settings = ProxyStore.state.value
                 val node = settings.selected ?: error("尚未导入可用的代理节点，请先在下方导入订阅")
-                val config = ProxyStore.configForService()
+                val config = try {
+                    ProxyStore.configForService()
+                } catch (error: Throwable) {
+                    throw IllegalStateException("生成代理配置失败：${error.message ?: error.javaClass.simpleName}", error)
+                }
                 val label = settings.targetLabel.ifBlank { node.tag }
                 ProxyVpnState.nodeName.value = label
                 ensureLibbox(applicationContext)
@@ -252,7 +258,12 @@ internal class ProxyVpnService : VpnService(), PlatformInterface, CommandServerH
                         created.start()
                         server = created
                     }
-                    server?.startOrReloadService(config, OverrideOptions())
+                    try {
+                        server?.startOrReloadService(config, OverrideOptions())
+                    } catch (error: Throwable) {
+                        if (error is kotlinx.coroutines.CancellationException) throw error
+                        throw IllegalStateException("启动代理内核失败：${error.message ?: error.javaClass.simpleName}", error)
+                    }
                 }
                 ProxyVpnState.running.value = true
                 ProxyVpnState.connecting.value = false

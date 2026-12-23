@@ -26,8 +26,8 @@ android {
         applicationId = "com.gggateway.app"
         minSdk = 29
         targetSdk = 36
-        versionCode = 58
-        versionName = "0.3.45"
+        versionCode = 59
+        versionName = "0.3.46"
         resValue("string", "gg_release_repository", releaseRepository.get())
     }
 

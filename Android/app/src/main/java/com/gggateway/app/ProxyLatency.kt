@@ -9,6 +9,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
@@ -21,7 +23,12 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URL
 import java.nio.ByteBuffer
+import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 
 /**
  * 节点延迟测量。
@@ -33,6 +40,7 @@ import java.util.concurrent.ConcurrentHashMap
 internal object ProxyLatency {
     private const val CONNECT_TIMEOUT_MS = 4_000
     private const val TOTAL_TIMEOUT_MS = 5_000
+    private const val MAX_PARALLEL_MEASURES = 8
     private val PROBE_URLS = listOf(
         "https://cp.cloudflare.com/generate_204",
         "https://www.gstatic.com/generate_204",
@@ -109,17 +117,21 @@ internal object ProxyLatency {
         if (nodes.isEmpty()) return
         val tags = nodes.map { it.tag }.toSet()
         _testing.update { it + tags }
+        // 同时测速的节点数设上限：大订阅若把 Dispatchers.IO 线程池占满，
+        // 会连带拖慢代理内核的启动（连接 VPN 卡在「连接中…」），界面也会长时间停在「测速中」。
+        val gate = Semaphore(MAX_PARALLEL_MEASURES)
         try {
             coroutineScope {
                 nodes.map { node ->
                     async {
-                        val millis = try {
-                            measure(node)
+                        var millis = -1
+                        try {
+                            gate.withPermit { millis = measure(node) }
                         } catch (error: CancellationException) {
                             _testing.update { it - node.tag }
                             throw error
                         } catch (_: Exception) {
-                            -1
+                            millis = -1
                         }
                         _results.update { it + (node.tag to millis) }
                         _testing.update { it - node.tag }
@@ -171,11 +183,18 @@ internal object ProxyLatency {
  * 避免手机系统 DNS 慢、被劫持或返回污染 IP 导致测速误判超时；失败时退回系统解析。
  */
 internal object NodeDns {
-    private const val DNS_TIMEOUT_MS = 1_500
+    private const val DNS_TIMEOUT_MS = 1_200
+    private const val DNS_BUDGET_MS = 1_800
+    private const val SYSTEM_DNS_BUDGET_MS = 2_500L
     private val cache = ConcurrentHashMap<String, List<InetAddress>>()
     private val DNS_SERVERS = listOf("223.5.5.5", "119.29.29.29")
     private val IPV4 = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
     private val IPV6 = Regex("^[0-9a-fA-F:]+$")
+
+    /** 守护线程池：多个 DNS 服务器并行查询，并在超时后放弃，避免单个节点把测速卡死。 */
+    private val pool: ExecutorService = Executors.newCachedThreadPool { runnable ->
+        Thread(runnable, "hxq-node-dns").apply { isDaemon = true }
+    }
 
     fun resolve(host: String): List<InetAddress> {
         val clean = host.trim()
@@ -184,22 +203,48 @@ internal object NodeDns {
             return runCatching { listOf(InetAddress.getByName(clean)) }.getOrDefault(emptyList())
         }
         cache[clean]?.let { return it }
-        var addresses = emptyList<InetAddress>()
-        for (server in DNS_SERVERS) {
-            addresses = runCatching { query(clean, 1, server) }.getOrDefault(emptyList())
-            if (addresses.isNotEmpty()) break
-        }
-        if (addresses.isEmpty()) {
-            for (server in DNS_SERVERS) {
-                addresses = runCatching { query(clean, 28, server) }.getOrDefault(emptyList())
-                if (addresses.isNotEmpty()) break
-            }
-        }
-        if (addresses.isEmpty()) {
-            addresses = runCatching { InetAddress.getAllByName(clean).toList() }.getOrDefault(emptyList())
-        }
+        var addresses = queryAny(clean, 1)
+        if (addresses.isEmpty()) addresses = queryAny(clean, 28)
+        if (addresses.isEmpty()) addresses = systemResolve(clean)
         if (addresses.isNotEmpty()) cache[clean] = addresses
         return addresses
+    }
+
+    /** 所有 DNS 服务器并行查 A 或 AAAA，取最先成功的响应（总耗时不超过 [DNS_BUDGET_MS]）。 */
+    private fun queryAny(host: String, type: Int): List<InetAddress> {
+        val done = LinkedBlockingQueue<List<InetAddress>>()
+        val futures = DNS_SERVERS.map { server ->
+            pool.submit {
+                val found = runCatching { query(host, type, server) }.getOrDefault(emptyList())
+                if (found.isNotEmpty()) runCatching { done.offer(found) }
+            }
+        }
+        val deadline = System.nanoTime() + DNS_BUDGET_MS * 1_000_000L
+        try {
+            while (true) {
+                val left = (deadline - System.nanoTime()) / 1_000_000L
+                if (left <= 0) break
+                val found = done.poll(left, TimeUnit.MILLISECONDS)
+                if (found != null) return found
+                if (futures.all { it.isDone }) break
+            }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        } finally {
+            futures.forEach { it.cancel(true) }
+        }
+        return done.poll() ?: emptyList()
+    }
+
+    /** 系统解析兜底同样限时：系统 DNS 不可达时 InetAddress 可能阻塞很久。 */
+    private fun systemResolve(host: String): List<InetAddress> {
+        val task = pool.submit(Callable { InetAddress.getAllByName(host).toList() })
+        return try {
+            task.get(SYSTEM_DNS_BUDGET_MS, TimeUnit.MILLISECONDS)
+        } catch (_: Exception) {
+            task.cancel(true)
+            emptyList()
+        }
     }
 
     private fun query(host: String, type: Int, server: String): List<InetAddress> {

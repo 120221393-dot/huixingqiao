@@ -343,6 +343,9 @@ internal fun ProxyScreen() {
                 }
             }
             item {
+                val allTimedOut = testing.isEmpty() && settings.nodes.isNotEmpty() &&
+                    settings.nodes.all { (latency[it.tag] ?: 0) < 0 }
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -371,6 +374,15 @@ internal fun ProxyScreen() {
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                         ) { Text(if (testing.isNotEmpty()) "测速中…" else "测速", style = MaterialTheme.typography.labelMedium) }
                     }
+                }
+                if (allTimedOut) {
+                    Text(
+                        "全部节点测速超时：可能是订阅已过期、节点已失效，或当前网络无法访问这些节点。请先点上方「更新订阅」获取最新节点，或切换 Wi-Fi / 移动网络后点「测速」重试。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.error,
+                        modifier = Modifier.padding(horizontal = 2.dp),
+                    )
+                }
                 }
             }
             items(settings.nodes, key = { it.tag }) { node ->
