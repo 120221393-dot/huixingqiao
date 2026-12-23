@@ -21,7 +21,7 @@
 ## 下载安装
 
 - 前往 [最新 Release](https://github.com/120221393-dot/huixingqiao/releases/latest) 下载 `GGGateway-Android-v<版本号>.apk`
-- 支持 Android 10 及以上；与旧版同签名，可直接覆盖安装
+- 支持 Android 10 及以上；独立包名 `com.huixingqiao.app`（与旧 GG Gateway 的 `com.gggateway.app` 不同），可与旧版同机共存，数据独立
 - 安装后默认更新源就是本仓库：App 内「检查更新」会自动下载 APK 并拉起安装器
 
 ## 功能一览
@@ -90,7 +90,7 @@ cd Android
 ./gradlew :gateway:test :app:assembleDebug
 ```
 
-- Debug 包：`Android/app/build/outputs/apk/debug/app-debug.apk`，包名 `com.gggateway.app.dev`，显示名「汇星桥 Dev」，可与正式版同机共存
+- Debug 包：`Android/app/build/outputs/apk/debug/app-debug.apk`，包名 `com.huixingqiao.app.dev`，显示名「汇星桥 Dev」，可与正式版同机共存
 - 正式签名包：配置 `ANDROID_KEYSTORE_PATH`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD` 后执行 `./gradlew :app:assembleRelease`，产物在 `Android/app/build/outputs/apk/release/app-release.apk`
 - 模拟器需要 x86_64 时：`./gradlew :app:assembleRelease -PproxyAbis=arm64-v8a,x86_64`
 

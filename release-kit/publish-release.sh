@@ -97,7 +97,7 @@ if [[ -z "$NOTES" ]]; then
 
 安装包：\`${ASSET_NAME}\`（${MB} MB）
 
-下载后直接覆盖安装即可（签名与旧版一致）。"
+独立包名共存版（`com.huixingqiao.app`）：可与旧 GG Gateway（`com.gggateway.app`）同时安装，数据独立，不会覆盖旧版。"
 fi
 
 info "→ 创建 Release ${TAG} …"

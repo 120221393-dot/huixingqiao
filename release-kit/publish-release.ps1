@@ -124,7 +124,7 @@ if (-not $Notes) {
 
 安装包：``$assetName``（$([math]::Round($apkItem.Length / 1MB, 1)) MB）
 
-下载后直接覆盖安装即可（签名与旧版一致）。
+独立包名共存版（``com.huixingqiao.app``）：可与旧 GG Gateway（``com.gggateway.app``）同时安装，数据独立，不会覆盖旧版。
 "@
 }
 

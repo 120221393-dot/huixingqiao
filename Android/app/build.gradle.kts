@@ -23,11 +23,12 @@ android {
     buildToolsVersion = "36.0.0"
 
     defaultConfig {
-        applicationId = "com.gggateway.app"
+        // 独立包名（与旧 GG Gateway 的 com.gggateway.app 不同），使汇星桥可与旧版同机共存
+        applicationId = "com.huixingqiao.app"
         minSdk = 29
         targetSdk = 36
-        versionCode = 60
-        versionName = "0.3.47"
+        versionCode = 61
+        versionName = "0.3.48"
         resValue("string", "gg_release_repository", releaseRepository.get())
     }
 
