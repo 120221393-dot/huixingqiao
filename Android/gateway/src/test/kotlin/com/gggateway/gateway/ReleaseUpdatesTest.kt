@@ -36,6 +36,38 @@ class ReleaseUpdatesTest {
         assertEquals("https://github.com/example/GGGateway", ReleaseUpdates.repositoryUrl("example/GGGateway"))
     }
 
+    @Test fun atomFeedFallbackFindsLatestPublishedAndroidRelease() {
+        val feed = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <feed xmlns="http://www.w3.org/2005/Atom">
+              <title>Release notes from huixingqiao</title>
+              <entry>
+                <id>tag:github.com,2008:Repository/1/android-v0.2.0</id>
+                <updated>2026-12-23T02:43:30Z</updated>
+                <link rel="alternate" type="text/html" href="https://github.com/example/GGGateway/releases/tag/android-v0.2.0"/>
+                <title>汇星桥 v0.2.0</title>
+              </entry>
+              <entry>
+                <id>tag:github.com,2008:Repository/1/android-v0.1.0</id>
+                <updated>2026-12-22T12:00:00Z</updated>
+                <title>汇星桥 v0.1.0</title>
+              </entry>
+              <entry>
+                <id>tag:github.com,2008:Repository/1/ios-v9.0.0</id>
+                <updated>2026-12-22T12:00:00Z</updated>
+                <title>iOS</title>
+              </entry>
+            </feed>
+        """.trimIndent()
+        val installed = assertNotNull(AppReleaseVersion.parse("0.1.0"))
+        val newest = assertNotNull(ReleaseUpdates.newestAtomRelease(feed, installed))
+        assertEquals("0.2.0", newest.version)
+        assertEquals("", newest.apkUrl)
+        val source = assertNotNull(ReleaseUpdates.create("example/GGGateway", "0.1.0"))
+        assertEquals("https://github.com/example/GGGateway/releases/download/android-v0.2.0/GGGateway-Android-v0.2.0.apk", source.apkDownloadUrl("0.2.0"))
+        assertNull(ReleaseUpdates.newestAtomRelease(feed, assertNotNull(AppReleaseVersion.parse("0.2.0"))))
+    }
+
     @Test fun sessionIgnoreRepromptsOnNewerVersionOrAppRestart() = runBlocking {
         val store = InMemoryUpdateStore()
         val source = assertNotNull(ReleaseUpdates.create("example/GGGateway", "0.1.0"))

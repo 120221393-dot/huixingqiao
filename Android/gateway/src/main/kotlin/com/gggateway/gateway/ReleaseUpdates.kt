@@ -54,7 +54,33 @@ class ReleaseUpdates private constructor(val repository: String, internal val in
 
     fun releaseUrl(version: String): String = "https://github.com/$repository/releases/tag/android-v$version"
 
-    suspend fun latestRelease(): ReleaseUpdate = withContext(Dispatchers.IO) {
+    fun apkDownloadUrl(version: String): String =
+        "https://github.com/$repository/releases/download/android-v$version/GGGateway-Android-v$version.apk"
+
+    /**
+     * 查询最新可用版本；当前已是最新时返回 null。
+     * 优先 GitHub API；api.github.com 不可达（国内网络常见）时回退到 github.com 的 releases.atom 订阅源，
+     * 此时 APK 地址按固定命名规则拼接，大小以 0 表示未知。
+     */
+    suspend fun latestRelease(): ReleaseUpdate? = withContext(Dispatchers.IO) {
+        val apiFailure: Throwable
+        try {
+            return@withContext fetchFromApi()
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Throwable) {
+            apiFailure = error
+        }
+        try {
+            fetchFromAtom()
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Throwable) {
+            throw apiFailure
+        }
+    }
+
+    private suspend fun fetchFromApi(): ReleaseUpdate? {
         val url = "https://api.github.com/repos/$repository/releases".toHttpUrl().newBuilder()
             .addQueryParameter("per_page", "30")
             .build()
@@ -67,7 +93,21 @@ class ReleaseUpdates private constructor(val repository: String, internal val in
         client.newCall(request).await().use { response ->
             if (!response.isSuccessful) throw IOException("GitHub HTTP ${response.code}")
             val body = response.body?.string() ?: throw IOException("Empty GitHub response")
-            newestRelease(body, installedVersion) ?: throw IOException("No newer release with an uploaded APK")
+            return newestRelease(body, installedVersion)
+        }
+    }
+
+    private suspend fun fetchFromAtom(): ReleaseUpdate? {
+        val request = Request.Builder()
+            .url("https://github.com/$repository/releases.atom")
+            .header("Accept", "application/atom+xml")
+            .header("User-Agent", "GGGateway/${installedVersion.text}")
+            .build()
+        client.newCall(request).await().use { response ->
+            if (!response.isSuccessful) throw IOException("GitHub HTTP ${response.code}")
+            val body = response.body?.string() ?: throw IOException("Empty GitHub response")
+            val newest = newestAtomRelease(body, installedVersion) ?: return null
+            return newest.copy(apkUrl = apkDownloadUrl(newest.version))
         }
     }
 
@@ -89,6 +129,22 @@ class ReleaseUpdates private constructor(val repository: String, internal val in
 
         internal fun newestVersion(body: String, minimum: AppReleaseVersion): AppReleaseVersion =
             newestRelease(body, minimum)?.let { AppReleaseVersion.parse(it.version) } ?: minimum
+
+        private val atomEntryPattern = Regex("<entry>(.*?)</entry>", setOf(RegexOption.DOT_MATCHES_ALL))
+        private val atomVersionPattern = Regex("/android-v(\\d+\\.\\d+\\.\\d+)</id>")
+
+        /** 从 releases.atom 解析出比当前更新的最新版本（订阅源按更新时间倒序，仅含正式发布）。 */
+        internal fun newestAtomRelease(body: String, minimum: AppReleaseVersion): ReleaseUpdate? {
+            var newest: AppReleaseVersion? = null
+            for (entry in atomEntryPattern.findAll(body)) {
+                val versionText = atomVersionPattern.find(entry.groupValues[1])?.groupValues?.get(1) ?: continue
+                val version = AppReleaseVersion.parse(versionText) ?: continue
+                if (version <= minimum) continue
+                if (newest == null || version > newest) newest = version
+            }
+            val picked = newest ?: return null
+            return ReleaseUpdate(picked.text, "", 0L)
+        }
 
         internal fun newestRelease(body: String, minimum: AppReleaseVersion): ReleaseUpdate? {
             val releases = parseJson(body) as? JsonArray ?: throw IOException("Invalid GitHub response")

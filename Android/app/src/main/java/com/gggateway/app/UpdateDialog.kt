@@ -24,9 +24,10 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.gggateway.gateway.ReleaseUpdateCoordinator
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
-/** 「发现新版本」弹窗：支持应用内下载（进度条）→ 下载完成自动拉起系统安装器。 */
+/** 「发现新版本」弹窗：支持应用内下载（自动探测可用下载源 / 失败切换镜像）→ 下载完成自动拉起系统安装器。 */
 @Composable
 internal fun UpdateAvailableDialog(
     prompt: ReleaseUpdateCoordinator.Prompt,
@@ -37,13 +38,52 @@ internal fun UpdateAvailableDialog(
     val uriHandler = LocalUriHandler.current
     var downloadId by remember { mutableStateOf<Long?>(null) }
     var state by remember { mutableStateOf<AppUpdateInstaller.DownloadState>(AppUpdateInstaller.DownloadState.Idle) }
+    var picking by remember { mutableStateOf(false) }
+    var sourceLabel by remember { mutableStateOf<String?>(null) }
 
     fun startDownload() {
         if (prompt.apkUrl.isBlank()) return
         scope.launch {
-            val id = installer.enqueue(prompt.apkUrl, prompt.version)
-            downloadId = id
-            installer.stateFlow(id).collect { state = it }
+            var excluded = emptySet<String>()
+            val candidates = UpdateSources.candidates(prompt.apkUrl)
+            state = AppUpdateInstaller.DownloadState.Idle
+            while (true) {
+                picking = true
+                val url = installer.pickDownloadUrl(prompt.apkUrl, excluded)
+                picking = false
+                if (url == null) {
+                    state = AppUpdateInstaller.DownloadState.Failed(
+                        if (excluded.isEmpty()) "无法连接更新下载源，请检查网络后重试" else "下载失败（已尝试全部下载源），请检查网络或稍后重试",
+                    )
+                    break
+                }
+                sourceLabel = UpdateSources.label(url)
+                val id = try {
+                    installer.enqueue(url, prompt.version)
+                } catch (error: Exception) {
+                    excluded = excluded + url
+                    if (candidates.all { it in excluded }) {
+                        state = AppUpdateInstaller.DownloadState.Failed("无法创建下载任务：${error.message ?: "未知错误"}")
+                        break
+                    }
+                    continue
+                }
+                downloadId = id
+                var failed: AppUpdateInstaller.DownloadState.Failed? = null
+                installer.stateFlow(id).collect { update ->
+                    if (update is AppUpdateInstaller.DownloadState.Failed) {
+                        failed = update
+                    } else if (update !is AppUpdateInstaller.DownloadState.Idle) {
+                        state = update
+                    }
+                }
+                val failure = failed ?: break
+                excluded = excluded + url
+                if (candidates.all { it in excluded }) {
+                    state = AppUpdateInstaller.DownloadState.Failed("${failure.reason}（已尝试全部下载源）")
+                    break
+                }
+            }
         }
     }
 
@@ -70,6 +110,11 @@ internal fun UpdateAvailableDialog(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
+                        } else if (picking) {
+                            Spacer(Modifier.height(12.dp))
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                            Spacer(Modifier.height(4.dp))
+                            Text("正在检测可用的下载源…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
                     is AppUpdateInstaller.DownloadState.Progress -> {
@@ -92,6 +137,10 @@ internal fun UpdateAvailableDialog(
                         Spacer(Modifier.height(12.dp))
                         Text(s.reason, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                     }
+                }
+                if (sourceLabel != null && state !is AppUpdateInstaller.DownloadState.Completed) {
+                    Spacer(Modifier.height(4.dp))
+                    Text("下载源：${sourceLabel}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
         },
@@ -119,7 +168,7 @@ internal fun UpdateAvailableDialog(
                         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                             TextButton(onClick = { checker.skip(prompt.version) }) { Text("跳过此版本") }
                             TextButton(onClick = { checker.ignoreForSession(prompt.version) }) { Text("本次忽略") }
-                            if (state !is AppUpdateInstaller.DownloadState.Progress) {
+                            if (state !is AppUpdateInstaller.DownloadState.Progress && !picking) {
                                 if (prompt.apkUrl.isNotBlank()) {
                                     TextButton(onClick = { startDownload() }) {
                                         Text("下载更新", fontWeight = FontWeight.SemiBold)

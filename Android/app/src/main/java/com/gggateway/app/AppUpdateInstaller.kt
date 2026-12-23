@@ -7,9 +7,37 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.Settings
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.withContext
+import java.net.HttpURLConnection
+import java.net.URL
+
+/** GitHub Release 资产的可用下载源：先直连，不通时依次回退到公共加速镜像。 */
+internal object UpdateSources {
+    private const val MAX_MIRRORS = 4
+    private val MIRROR_PREFIXES = listOf(
+        "https://ghfast.top/",
+        "https://gh-proxy.com/",
+        "https://gh-proxy.org/",
+        "https://ghfile.geekertao.top/",
+    )
+
+    fun candidates(apkUrl: String): List<String> {
+        val url = apkUrl.trim()
+        if (url.isEmpty()) return emptyList()
+        if (!url.startsWith("https://github.com/")) return listOf(url)
+        return (listOf(url) + MIRROR_PREFIXES.take(MAX_MIRRORS).map { it + url }).distinct()
+    }
+
+    fun label(url: String): String =
+        if (url.startsWith("https://github.com/")) "GitHub 直连" else "加速镜像"
+}
 
 /** 应用内下载 APK 并触发系统安装器安装。下载走系统 DownloadManager，无需存储权限（minSdk 29）。 */
 internal class AppUpdateInstaller(private val context: Context) {
@@ -20,6 +48,49 @@ internal class AppUpdateInstaller(private val context: Context) {
         data class Progress(val percent: Int) : DownloadState
         data object Completed : DownloadState
         data class Failed(val reason: String) : DownloadState
+    }
+
+    /**
+     * 并行探测各下载源（带 Range 实际读取首字节），按优先级返回第一个可用的地址；
+     * 直连不可用时自动落到镜像，避免点「下载更新」后系统下载器一直失败。
+     */
+    suspend fun pickDownloadUrl(apkUrl: String, exclude: Set<String> = emptySet()): String? = withContext(Dispatchers.IO) {
+        val candidates = UpdateSources.candidates(apkUrl).filterNot { it in exclude }
+        if (candidates.isEmpty()) return@withContext null
+        val reachable = coroutineScope {
+            candidates.map { url ->
+                async {
+                    url to probe(url)
+                }
+            }.awaitAll()
+        }
+        reachable.firstOrNull { it.second }?.first
+    }
+
+    private fun probe(url: String): Boolean {
+        val connection = try {
+            URL(url).openConnection() as HttpURLConnection
+        } catch (_: Exception) {
+            return false
+        }
+        return try {
+            connection.requestMethod = "GET"
+            connection.connectTimeout = 4_000
+            connection.readTimeout = 5_000
+            connection.instanceFollowRedirects = true
+            connection.setRequestProperty("Range", "bytes=0-1023")
+            connection.setRequestProperty("User-Agent", "GGGateway-Update")
+            val code = connection.responseCode
+            if (code !in 200..299) return false
+            connection.inputStream.use { input ->
+                val buffer = ByteArray(1024)
+                input.read(buffer) >= 0
+            }
+        } catch (_: Exception) {
+            false
+        } finally {
+            connection.disconnect()
+        }
     }
 
     fun enqueue(apkUrl: String, version: String): Long {
