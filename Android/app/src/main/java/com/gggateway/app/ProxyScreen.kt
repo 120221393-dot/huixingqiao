@@ -78,6 +78,7 @@ internal fun ProxyScreen() {
     var importing by remember { mutableStateOf(false) }
     var busyId by remember { mutableStateOf("") }
     var pendingDelete by remember { mutableStateOf<ProxySettings?>(null) }
+    var pendingRename by remember { mutableStateOf<ProxySettings?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
     var messageError by remember { mutableStateOf(false) }
 
@@ -150,9 +151,9 @@ internal fun ProxyScreen() {
         val targetId = target.id
         scope.launch {
             try {
-                val content = ProxySubscription.fetch(cleanUrl)
-                val sub = withContext(Dispatchers.Default) { ProxyConfig.parseSubscription(content) }
-                ProxyStore.updateSubscription(targetId, sub)
+                val fetched = ProxySubscription.fetch(cleanUrl)
+                val sub = withContext(Dispatchers.Default) { ProxyConfig.parseSubscription(fetched.body) }
+                ProxyStore.updateSubscription(targetId, sub, fetched.name)
                 val nameNow = ProxyStore.subscriptions.value.firstOrNull { it.id == targetId }?.let { displayName(it) }.orEmpty()
                 message = "已更新「${nameNow.ifBlank { "未命名订阅" }}」：${summary(sub)}"
                 messageError = false
@@ -202,18 +203,37 @@ internal fun ProxyScreen() {
                     }
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text("网络代理", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                        Text(
-                            when {
-                                connecting -> "正在连接…"
-                                running -> "已连接 · ${settings.targetLabel.ifBlank { activeNode }}"
-                                settings.effectiveMode == ProxyMode.RULE -> "未连接 · 规则模式按订阅分流"
-                                else -> "未连接 · 全局模式走所选节点"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (running) colors.primary else colors.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        when {
+                            connecting -> Text(
+                                "正在连接…",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.onSurfaceVariant,
+                            )
+                            running -> {
+                                // 订阅名和模式/节点分两行显示，避免挤在一行被省略号截断看不到节点。
+                                Text(
+                                    "已连接 · " + displayName(settings),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.Medium,
+                                    color = colors.primary,
+                                )
+                                Text(
+                                    settings.modeLabel.ifBlank { activeNode },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.onSurfaceVariant,
+                                )
+                            }
+                            settings.effectiveMode == ProxyMode.RULE -> Text(
+                                "未连接 · 规则模式按订阅分流",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.onSurfaceVariant,
+                            )
+                            else -> Text(
+                                "未连接 · 全局模式走所选节点",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.onSurfaceVariant,
+                            )
+                        }
                     }
                     if (connecting) {
                         CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
@@ -313,6 +333,7 @@ internal fun ProxyScreen() {
                         enabled = !importing && busyId.isEmpty(),
                         onUse = { useSubscription(s) },
                         onUpdate = { updateSubscription(s) },
+                        onRename = { pendingRename = s },
                         onDelete = { pendingDelete = s },
                     )
                 }
@@ -321,7 +342,7 @@ internal fun ProxyScreen() {
                     onValueChange = { subName = it },
                     modifier = Modifier.fillMaxWidth(),
                     label = { Text("订阅名称（可选）") },
-                    placeholder = { Text("留空则用订阅域名命名") },
+                    placeholder = { Text("留空则用订阅自带名称，读不到时用域名") },
                     singleLine = true,
                     enabled = !importing && busyId.isEmpty(),
                 )
@@ -345,9 +366,9 @@ internal fun ProxyScreen() {
                             messageError = false
                             scope.launch {
                                 try {
-                                    val content = ProxySubscription.fetch(target)
-                                    val sub = withContext(Dispatchers.Default) { ProxyConfig.parseSubscription(content) }
-                                    val added = ProxyStore.addSubscription(target, sub, preferredName)
+                                    val fetched = ProxySubscription.fetch(target)
+                                    val sub = withContext(Dispatchers.Default) { ProxyConfig.parseSubscription(fetched.body) }
+                                    val added = ProxyStore.addSubscription(target, sub, preferredName, fetched.name)
                                     url = ""
                                     subName = ""
                                     message = "已添加订阅「${displayName(added)}」：${summary(sub)}"
@@ -375,7 +396,7 @@ internal fun ProxyScreen() {
                         }
                     }
                     Text(
-                        "支持 Clash YAML：ss / vmess / vless / trojan / hysteria2 等协议；解析策略组、分流规则与 DNS（默认规则模式）。每个订阅的节点、规则、模式与节点选择各自保存，添加后立即切换为当前订阅；链接重复会更新原订阅。",
+                        "支持 Clash YAML：ss / vmess / vless / trojan / hysteria2 等协议；解析策略组、分流规则与 DNS（默认规则模式）。每个订阅的节点、规则、模式与节点选择各自保存，添加后立即切换为当前订阅；链接重复会更新原订阅（填了名称会同时改名）。",
                         style = MaterialTheme.typography.labelSmall,
                         color = colors.onSurfaceVariant,
                         modifier = Modifier.weight(1f),
@@ -567,6 +588,48 @@ internal fun ProxyScreen() {
             },
         )
     }
+
+    pendingRename?.let { target ->
+        RenameSubscriptionDialog(
+            target = target,
+            onDismiss = { pendingRename = null },
+            onSave = { value ->
+                ProxyStore.renameSubscription(target.id, value)
+                val saved = ProxyStore.subscriptions.value.firstOrNull { it.id == target.id } ?: target
+                pendingRename = null
+                message = "订阅已改名为「${displayName(saved)}」"
+                messageError = false
+            },
+        )
+    }
+}
+
+@Composable
+private fun RenameSubscriptionDialog(target: ProxySettings, onDismiss: () -> Unit, onSave: (String) -> Unit) {
+    var text by remember(target.id) { mutableStateOf(target.name) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("订阅改名") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { if (it.length <= 40) text = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("订阅名称") },
+                    placeholder = { Text("留空则恢复为订阅域名") },
+                    singleLine = true,
+                )
+                Text(
+                    "名称只保存在本机，用于界面显示和区分订阅，不影响节点、规则或连接。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+        confirmButton = { TextButton(onClick = { onSave(text) }) { Text("保存") } },
+    )
 }
 
 @Composable
@@ -577,6 +640,7 @@ private fun SubscriptionItem(
     enabled: Boolean,
     onUse: () -> Unit,
     onUpdate: () -> Unit,
+    onRename: () -> Unit,
     onDelete: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -651,6 +715,11 @@ private fun SubscriptionItem(
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                     ) { Text("切换使用", style = MaterialTheme.typography.labelMedium) }
                 }
+                TextButton(
+                    onClick = onRename,
+                    enabled = enabled && !busy,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                ) { Text("改名", style = MaterialTheme.typography.labelMedium) }
                 TextButton(
                     onClick = onUpdate,
                     enabled = enabled && !busy,

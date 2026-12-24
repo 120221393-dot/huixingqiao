@@ -45,12 +45,12 @@ internal data class ProxySettings(
 
     val selected: ProxyNode? get() = nodes.firstOrNull { it.tag == selectedTag } ?: nodes.firstOrNull()
 
-    /** 模式与出口描述（不含订阅名）。 */
+    /** 模式与出口描述（不含订阅名）。规则模式自动选择时注明由策略组择优。 */
     val modeLabel: String
         get() = if (effectiveMode == ProxyMode.RULE) {
-            if (autoSelect) "规则模式 · 自动选择" else "规则模式 · " + (selected?.tag ?: "自动选择")
+            if (autoSelect) "规则模式 · 自动选择（策略组择优）" else "规则模式 · 节点：" + (selected?.tag ?: "自动选择")
         } else {
-            selected?.tag.orEmpty()
+            "全局模式 · 节点：" + selected?.tag.orEmpty()
         }
 
     /** 连接状态 / 通知里显示的目标描述：订阅名 · 模式与出口。 */
@@ -119,19 +119,35 @@ internal object ProxyStore {
     /**
      * 新增一个订阅并立即设为当前订阅。若链接已存在，则更新已有订阅的内容并切到它。
      * 每个订阅相互独立，不会把节点合并进其它订阅。
+     *
+     * 名称优先级：本次手动填写的 [name] > 订阅响应头自带的名字 [remoteName] > 订阅域名。
+     * 链接重复时：手填了新名字就改名；没填但原名称还是自动名（域名）且响应头带来真名，也一并更新。
      */
-    fun addSubscription(url: String, content: ProxySubscriptionContent, name: String = ""): ProxySettings {
+    fun addSubscription(
+        url: String,
+        content: ProxySubscriptionContent,
+        name: String = "",
+        remoteName: String = "",
+    ): ProxySettings {
         val current = _subscriptions.value
         val cleanUrl = url.trim()
+        val preferred = ProxySubscription.sanitizeName(name)
+        val remote = ProxySubscription.sanitizeName(remoteName)
         val duplicate = current.firstOrNull { it.subscriptionUrl.trim() == cleanUrl }
         if (duplicate != null) {
-            updateSubscription(duplicate.id, content)
+            val renamed = when {
+                preferred.isNotBlank() -> preferred
+                remote.isNotBlank() && isAutoName(duplicate.name, duplicate.subscriptionUrl) -> remote
+                else -> duplicate.name
+            }
+            if (renamed != duplicate.name) renameSubscription(duplicate.id, renamed)
+            updateSubscription(duplicate.id, content, remote)
             activate(duplicate.id)
             return _subscriptions.value.first { it.id == duplicate.id }
         }
         val sub = ProxySettings(
             id = newId(current),
-            name = name.trim().ifBlank { suggestName(cleanUrl, current) },
+            name = preferred.ifBlank { remote }.ifBlank { suggestName(cleanUrl, current) },
             subscriptionUrl = cleanUrl,
             nodes = content.nodes,
             selectedTag = "",
@@ -149,12 +165,17 @@ internal object ProxyStore {
     }
 
     /** 更新记录在案的订阅内容（沿用该订阅的 URL、名称、模式与仍有效的节点选择）。 */
-    fun updateSubscription(id: String, content: ProxySubscriptionContent) {
+    fun updateSubscription(id: String, content: ProxySubscriptionContent, remoteName: String = "") {
         val current = _subscriptions.value
         val index = current.indexOfFirst { it.id == id }
         if (index < 0) return
         val old = current[index]
+        val remote = ProxySubscription.sanitizeName(remoteName)
+        // 名称还是自动生成的域名、且订阅这次返回了真名（profile-title / content-disposition）时更新为真名；
+        // 用户手动改过的名字不覆盖。
+        val nextName = if (remote.isNotBlank() && isAutoName(old.name, old.subscriptionUrl)) remote else old.name
         val updated = old.copy(
+            name = nextName,
             nodes = content.nodes,
             groups = content.groups,
             rules = content.rules,
@@ -163,6 +184,18 @@ internal object ProxyStore {
             updatedAt = System.currentTimeMillis(),
         )
         replace(updated)
+    }
+
+    /** 给订阅改名；传空则恢复自动名（订阅域名）。名称只保存在本机，不影响订阅内容。 */
+    fun renameSubscription(id: String, name: String) {
+        val current = _subscriptions.value
+        val index = current.indexOfFirst { it.id == id }
+        if (index < 0) return
+        val old = current[index]
+        val clean = ProxySubscription.sanitizeName(name)
+            .ifBlank { suggestName(old.subscriptionUrl, current.filterNot { it.id == id }) }
+        if (clean == old.name) return
+        replace(old.copy(name = clean))
     }
 
     /** 切换当前使用的订阅：只换启用对象，各订阅自己的节点与规则互不影响。 */
@@ -345,18 +378,41 @@ internal object ProxyStore {
 
     /** 默认订阅名取订阅域名；重名时追加序号。 */
     private fun suggestName(url: String, existing: List<ProxySettings>): String {
-        val host = runCatching { URI(url).host }.getOrNull().orEmpty().trim().ifBlank { "订阅" }
+        val host = hostOf(url)
         val taken = existing.map { it.name }.toSet()
         if (host !in taken) return host
         var n = 2
         while ("$host $n" in taken) n++
         return "$host $n"
     }
+
+    private fun hostOf(url: String): String =
+        runCatching { URI(url.trim()).host }.getOrNull().orEmpty().trim().ifBlank { "订阅" }
+
+    /** 是否是自动生成的默认名（空、订阅域名，或域名 + 序号）；自动名可以在拿到真名时被替换。 */
+    private fun isAutoName(name: String, url: String): Boolean {
+        val value = name.trim()
+        if (value.isEmpty()) return true
+        val host = hostOf(url)
+        if (value == host) return true
+        if (!value.startsWith(host)) return false
+        val suffix = value.removePrefix(host).trim()
+        return suffix.isNotEmpty() && suffix.all { it.isDigit() }
+    }
 }
 
+internal data class FetchedSubscription(val body: String, val name: String = "")
+
 internal object ProxySubscription {
-    /** 下载 Clash 订阅文本。需在 IO 线程调用。 */
-    suspend fun fetch(url: String): String = withContext(Dispatchers.IO) {
+    private const val MAX_NAME_LENGTH = 40
+
+    /**
+     * 下载 Clash 订阅文本，并尽量从响应头读出订阅自己的名字：
+     * - `profile-title`（v2board / SSPanel 常见，可能是 `base64:...`）
+     * - `content-disposition` 的 `filename*=` / `filename=`（含 `filename="xxx.yaml"`）
+     * 读不到时 name 为空，由调用方退回订阅域名。需在 IO 线程调用。
+     */
+    suspend fun fetch(url: String): FetchedSubscription = withContext(Dispatchers.IO) {
         val target = URL(url.trim())
         require(target.protocol == "http" || target.protocol == "https") { "订阅地址必须以 http:// 或 https:// 开头" }
         val connection = (target.openConnection() as HttpURLConnection).apply {
@@ -373,8 +429,12 @@ internal object ProxySubscription {
                 val detail = connection.errorStream?.bufferedReader()?.use { it.readText() }?.take(160).orEmpty()
                 error("订阅下载失败（HTTP $code）" + if (detail.isNotBlank()) "：$detail" else "")
             }
+            val name = nameFromHeaders(
+                profileTitle = connection.getHeaderField("profile-title"),
+                contentDisposition = connection.getHeaderField("content-disposition"),
+            )
             val stream = connection.inputStream
-            val bytes = stream.use { input ->
+            val body = stream.use { input ->
                 val buffer = ByteArrayOutputStream()
                 val chunk = ByteArray(16 * 1024)
                 var total = 0
@@ -385,11 +445,59 @@ internal object ProxySubscription {
                     if (total > 4 * 1024 * 1024) error("订阅内容超过 4 MB，已中止")
                     buffer.write(chunk, 0, read)
                 }
-                buffer.toByteArray()
+                String(buffer.toByteArray(), Charsets.UTF_8)
             }
-            String(bytes, Charsets.UTF_8)
+            FetchedSubscription(body = body, name = name)
         } finally {
             connection.disconnect()
         }
+    }
+
+    /** 从订阅响应头解析订阅名：优先 profile-title，其次 content-disposition 的文件名。 */
+    internal fun nameFromHeaders(profileTitle: String?, contentDisposition: String?): String {
+        val title = parseProfileTitle(profileTitle)
+        if (title.isNotEmpty()) return title
+        return parseDispositionName(contentDisposition)
+    }
+
+    /** 清理订阅名：去控制字符、合并空白、去掉 .yaml/.yml/.txt/.conf 后缀并限长。 */
+    internal fun sanitizeName(raw: String): String {
+        val flattened = raw.filterNot { it.isISOControl() }.replace(Regex("\\s+"), " ").trim()
+        if (flattened.isEmpty()) return ""
+        val stripped = flattened.replace(Regex("(?i)\\.(ya?ml|txt|conf)$"), "").trim()
+        return stripped.take(MAX_NAME_LENGTH).trim()
+    }
+
+    private fun parseProfileTitle(raw: String?): String {
+        var text = raw?.trim().orEmpty()
+        if (text.isEmpty()) return ""
+        if (text.startsWith("base64:", ignoreCase = true)) {
+            val bytes = runCatching {
+                android.util.Base64.decode(text.substring(7).trim(), android.util.Base64.DEFAULT)
+            }.getOrNull() ?: return ""
+            text = String(bytes, Charsets.UTF_8)
+        } else if (text.contains('%')) {
+            text = runCatching { java.net.URLDecoder.decode(text, "UTF-8") }.getOrDefault(text)
+        }
+        return sanitizeName(text)
+    }
+
+    private fun parseDispositionName(raw: String?): String {
+        val text = raw?.trim().orEmpty()
+        if (text.isEmpty()) return ""
+        // filename*=UTF-8''%E5%AE%9D%E5%8F%AF%E6%A2%A6.yaml
+        val extended = Regex("(?i)filename\\*\\s*=\\s*([^;]+)").find(text)?.groupValues?.get(1)?.trim()
+        if (!extended.isNullOrEmpty()) {
+            val encoded = extended.substringAfter("''", extended)
+            val decoded = runCatching { java.net.URLDecoder.decode(encoded.replace("+", "%2B"), "UTF-8") }.getOrDefault(encoded)
+            val clean = sanitizeName(decoded)
+            if (clean.isNotEmpty()) return clean
+        }
+        // filename="xxx.yaml" 或 filename=xxx.yaml
+        val match = Regex("(?i)filename\\s*=\\s*(?:\"([^\"]+)\"|([^;\"\\s]+))").find(text) ?: return ""
+        val value = match.groupValues[1].ifBlank { match.groupValues[2] }.trim()
+        if (value.isEmpty()) return ""
+        val decoded = runCatching { java.net.URLDecoder.decode(value.replace("+", "%2B"), "UTF-8") }.getOrDefault(value)
+        return sanitizeName(decoded)
     }
 }
