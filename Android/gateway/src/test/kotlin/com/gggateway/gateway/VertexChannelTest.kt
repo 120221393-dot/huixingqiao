@@ -43,12 +43,12 @@ class VertexChannelTest {
         val listed = VertexModels.list().map { it.name }.toSet()
         assertTrue("gemini-3.8-flash" in listed)
         assertTrue("gemini-3.7-flash" in listed)
-        assertTrue("gemini-3.5-flash" in listed)
+        assertTrue("gemini-3.5-flash-lite" in listed)
         assertTrue("gemini-4-neon" in listed && "gemini-4-hydrogen" in listed && "gemini-helium" in listed)
         val flash = assertNotNull(VertexModels.resolve("ver-gemini-3.7-flash-high"))
         assertEquals("gemini-3.7-flash", flash.model.name)
         assertEquals("HIGH", flash.thinking)
-        assertTrue("MINIMAL" in VertexModels.resolve("ver-gemini-3.5-flash-minimal")!!.model.effectiveThinkingLevels)
+        assertTrue("MINIMAL" in VertexModels.resolve("ver-gemini-3.5-flash-lite-minimal")!!.model.effectiveThinkingLevels)
         assertTrue("XHIGH" in VertexModels.resolve("ver-gemini-4-neon-xhigh")!!.model.effectiveThinkingLevels)
 
         // Unknown ver- names pass through so new Express models work without an app update.

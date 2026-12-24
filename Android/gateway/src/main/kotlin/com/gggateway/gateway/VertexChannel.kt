@@ -131,8 +131,6 @@ object VertexModels {
         "gemini-4-argon",
         "gemini-3.8-flash",
         "gemini-3.7-flash",
-        "gemini-3.6-flash",
-        "gemini-3.5-flash",
         "gemini-3.5-flash-lite",
         "gemini-3.1-pro-preview",
         "gemini-3.1-flash-lite",
@@ -187,8 +185,7 @@ object VertexModels {
         return when (name) {
             "gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-flash-image" ->
                 VertexQuota(10, 10, "官方 Express 速率表：10 次/分钟")
-            "gemini-3-flash-preview", "gemini-3.8-flash", "gemini-3.7-flash",
-            "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite" ->
+            "gemini-3-flash-preview", "gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.5-flash-lite" ->
                 VertexQuota(10, null, "官方标注 Dynamic（未给数字）；本地按 10 次/分钟轮询")
             "gemini-3.1-pro-preview" ->
                 VertexQuota(2, null, "官方标注 Dynamic（未给数字）；本地按 2 次/分钟轮询")
@@ -249,7 +246,6 @@ object VertexCost {
         "gemini-3-flash-preview" to Price(0.50, 0.05, 3.00),
         "gemini-3.1-pro-preview" to Price(2.00, 0.20, 12.00),
         "gemini-3.5-flash-lite" to Price(0.25, 0.025, 1.50),
-        "gemini-3.6-flash" to Price(0.50, 0.05, 3.00),
         "gemini-3.8-flash" to Price(1.00, 0.06, 2.45),
         "gemini-4-argon" to Price(4.00, 0.20, 20.00),
         "gemini-4-carbon" to Price(4.00, 0.20, 20.00),

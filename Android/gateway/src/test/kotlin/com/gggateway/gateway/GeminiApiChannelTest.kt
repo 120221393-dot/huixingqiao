@@ -45,11 +45,11 @@ class GeminiApiChannelTest {
 
         val names = GeminiApiModels.list().map { it.name }
         assertTrue("gemini-3.7-flash" in names)
-        assertTrue("gemini-3.5-flash" in names)
+        assertTrue("gemini-3.5-flash-lite" in names)
         val flash37 = assertNotNull(GeminiApiModels.resolve("ai-gemini-3.7-flash-high"))
         assertEquals("gemini-3.7-flash", flash37.model.name)
         assertEquals("HIGH", flash37.thinking)
-        assertTrue("MINIMAL" in assertNotNull(GeminiApiModels.resolve("ai-gemini-3.5-flash-low")).model.effectiveThinkingLevels)
+        assertTrue("MINIMAL" in assertNotNull(GeminiApiModels.resolve("ai-gemini-3.5-flash-lite-low")).model.effectiveThinkingLevels)
 
         val catalog = Catalog.merge(emptyList(), GeminiApiModels.list())
         val ids = catalog.allModels.map { it.id }
@@ -71,7 +71,7 @@ class GeminiApiChannelTest {
 
         assertContains(GeminiApiModels.quotaSummary("gemini-3.8-flash"), "20 次/天")
         assertContains(GeminiApiModels.quotaSummary("gemini-3.7-flash"), "20 次/天")
-        assertContains(GeminiApiModels.quotaSummary("gemini-3.5-flash"), "20 次/天")
+        assertContains(GeminiApiModels.quotaSummary("gemini-3-flash-preview"), "20 次/天")
         assertContains(GeminiApiModels.quotaSummary("gemini-3.5-flash-lite"), "500 次/天")
     }
 
