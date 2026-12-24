@@ -4,6 +4,8 @@ import android.content.Intent
 import android.net.Uri
 import android.os.PowerManager
 import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -86,6 +88,10 @@ import com.gggateway.gateway.LocalApiKey
 import com.gggateway.gateway.OverlayStyle
 import com.gggateway.gateway.ReleaseUpdateCoordinator
 import com.gggateway.gateway.SignerMode
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlinx.coroutines.CancellationException
 
 private enum class SettingsTone {
     MUTED,
@@ -134,6 +140,61 @@ internal fun SettingsScreen(runtime: BridgeRuntime, nav: BridgeNavigation, confi
 
     var showReset by remember { mutableStateOf(false) }
     var recovering by remember { mutableStateOf(false) }
+    var backupBusy by remember { mutableStateOf(false) }
+    var backupMessage by remember { mutableStateOf<String?>(null) }
+    var backupError by remember { mutableStateOf(false) }
+
+    fun backupFileName(): String {
+        val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.getDefault()).format(Date())
+        return "汇星桥备份-$stamp.zip"
+    }
+
+    fun doExport(uri: Uri) {
+        backupBusy = true
+        backupMessage = null
+        scope.perform(runtime) {
+            try {
+                runtime.exportBackup(uri)
+                backupMessage = "已导出备份"
+                backupError = false
+                toast("备份已导出")
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                backupMessage = error.message ?: error.javaClass.simpleName
+                backupError = true
+            } finally {
+                backupBusy = false
+            }
+        }
+    }
+
+    fun doImport(uri: Uri) {
+        backupBusy = true
+        backupMessage = null
+        scope.perform(runtime) {
+            try {
+                runtime.importBackup(uri)
+                backupMessage = "已导入；历史记录/日志/抓包将在重启应用后完整显示"
+                backupError = false
+                toast("备份已导入")
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                backupMessage = error.message ?: error.javaClass.simpleName
+                backupError = true
+            } finally {
+                backupBusy = false
+            }
+        }
+    }
+
+    val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+        if (uri != null) doExport(uri)
+    }
+    val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) doImport(uri)
+    }
 
     fun save(change: (GatewayConfig) -> GatewayConfig) {
         scope.perform(runtime) { runtime.saveConfig(change) }
@@ -294,6 +355,25 @@ internal fun SettingsScreen(runtime: BridgeRuntime, nav: BridgeNavigation, confi
                 summary = captureSummary,
                 onClick = { nav.open(Page.SettingsCaptures) },
             )
+        }
+
+        settingsSection("备份与恢复") {
+            SettingsDescription("把密钥、账户、订阅、调用记录等全部本地数据打包成一个备份文件，或从备份文件恢复。备份包含密钥，仅建议保存于本机、切勿上传或转发。")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilledTonalButton(onClick = { exportLauncher.launch(backupFileName()) }, enabled = !backupBusy) {
+                    Text(if (backupBusy) "处理中…" else "导出备份")
+                }
+                TextButton(onClick = { importLauncher.launch(arrayOf("application/zip")) }, enabled = !backupBusy) {
+                    Text("导入备份")
+                }
+            }
+            backupMessage?.let {
+                Text(
+                    it,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (backupError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                )
+            }
         }
 
         settingsGroupSection("通用") {

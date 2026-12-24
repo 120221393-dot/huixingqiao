@@ -208,6 +208,22 @@ internal object ProxyStore {
         replace(current.copy(mode = mode, selectedTag = selected, autoSelect = auto))
     }
 
+    /** 导出全部订阅的原始 JSON（与本地存储完全一致，供备份用）。 */
+    fun exportRaw(): String = prefs?.getString(KEY_SUBS, "").orEmpty()
+
+    /** 用备份里的订阅数据整体替换本地订阅，并立即刷新内存状态。 */
+    fun replaceAll(raw: String) {
+        val p = prefs ?: return
+        p.edit { putString(KEY_SUBS, raw) }
+        val stored = decodeAll(raw)
+        val subs = stored.first
+        val active = stored.second.takeIf { id -> id.isNotEmpty() && subs.any { it.id == id } }
+            ?: subs.firstOrNull()?.id.orEmpty()
+        activeId = active
+        _subscriptions.value = subs
+        _state.value = subs.firstOrNull { it.id == active } ?: ProxySettings()
+    }
+
     fun configForService(): String {
         val current = _state.value
         require(current.nodes.isNotEmpty()) { "尚未导入可用的代理节点" }

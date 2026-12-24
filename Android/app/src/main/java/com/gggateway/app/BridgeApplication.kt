@@ -3,6 +3,7 @@ package com.gggateway.app
 import android.app.Application
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.PowerManager
 import android.os.SystemClock
@@ -43,6 +44,10 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.security.UnrecoverableKeyException
+import java.io.BufferedOutputStream
+import java.io.File
+import java.io.IOException
+import java.util.zip.ZipOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 
 class BridgeApplication : Application() {
@@ -239,6 +244,89 @@ class BridgeRuntime(val context: Context) {
                 if (reset) updateChecker.resetPreferences()
                 cleanWebProfiles()
             }
+        }
+    }
+
+    /**
+     * 导出全部本地数据（密钥/账户/订阅/记录/日志/抓包/配额）为一个明文 zip 备份，写到给定 Uri。
+     * 备份含密钥与 cookie，仅用于本机迁移，切勿上传或转发。
+     */
+    suspend fun exportBackup(uri: Uri) {
+        awaitInitialization()
+        withContext(Dispatchers.IO) {
+            val settingsJson = BackupRestore.codec.encodeToString(state.snapshot)
+            val proxyRaw = ProxyStore.exportRaw()
+            val output = context.contentResolver.openOutputStream(uri)
+                ?: throw IOException("无法打开备份目标位置")
+            output.use { raw ->
+                ZipOutputStream(BufferedOutputStream(raw)).use { zip ->
+                    BackupRestore.writeTextEntry(
+                        zip, BackupRestore.ENTRY_MANIFEST,
+                        BackupRestore.manifestJson(System.currentTimeMillis()),
+                    )
+                    BackupRestore.writeTextEntry(zip, BackupRestore.ENTRY_SETTINGS, settingsJson)
+                    BackupRestore.writeTextEntry(zip, BackupRestore.ENTRY_PROXY, proxyRaw)
+                    val dataRoot = context.noBackupFilesDir
+                    BackupRestore.addDir(zip, BackupRestore.DATA_PREFIX + "invocations", File(dataRoot, "invocations"))
+                    BackupRestore.addDir(zip, BackupRestore.DATA_PREFIX + "runtime-logs", File(dataRoot, "runtime-logs"))
+                    BackupRestore.addDir(zip, BackupRestore.DATA_PREFIX + "captures", File(dataRoot, "captures"))
+                    BackupRestore.addFile(zip, BackupRestore.DATA_PREFIX + "model-quotas.json", File(dataRoot, "model-quotas.json"))
+                }
+            }
+        }
+    }
+
+    /** 从备份 zip 恢复全部本地数据。需先停止本地服务。 */
+    suspend fun importBackup(uri: Uri) {
+        awaitInitialization()
+        serviceOperations.withLock {
+            if (serviceRequested.value || gateway.phase.value != GatewayPhase.STOPPED) {
+                throw GatewayFailure(409, "请先停止本地服务，再导入备份。")
+            }
+            withContext(NonCancellable) {
+                val staging = File(context.cacheDir, "hxq-restore-${System.currentTimeMillis()}")
+                try {
+                    val unpacked = withContext(Dispatchers.IO) {
+                        context.contentResolver.openInputStream(uri)?.use { input ->
+                            BackupRestore.unpack(input, staging)
+                        } ?: throw IOException("无法打开备份文件")
+                    }
+                    // 1. 设置（密钥/账户/凭证）——用本包 KeyStore 密钥重新加密写入
+                    withContext(Dispatchers.IO) { encrypted.save(unpacked.settings) }
+                    state.reloadFromStorage { withContext(Dispatchers.IO) { encrypted.loadOrCreate() } }
+                    // 2. 订阅
+                    ProxyStore.replaceAll(unpacked.proxy)
+                    // 3. 历史数据文件
+                    withContext(Dispatchers.IO) {
+                        val dataRoot = context.noBackupFilesDir
+                        copyInto(File(staging, "invocations"), File(dataRoot, "invocations"))
+                        copyInto(File(staging, "runtime-logs"), File(dataRoot, "runtime-logs"))
+                        copyInto(File(staging, "captures"), File(dataRoot, "captures"))
+                        val quotasFile = File(staging, "model-quotas.json")
+                        if (quotasFile.isFile) {
+                            quotasFile.copyTo(File(dataRoot, "model-quotas.json"), overwrite = true)
+                        }
+                    }
+                    // 4. 触发重载
+                    captures.load()
+                    invocations.prune()
+                    logs.prune()
+                    storageProblem.value = null
+                    settingsUnreadable.value = false
+                } finally {
+                    withContext(Dispatchers.IO) { staging.deleteRecursively() }
+                }
+            }
+        }
+    }
+
+    private fun copyInto(source: File, target: File) {
+        if (!source.isDirectory) return
+        target.mkdirs()
+        source.listFiles()?.forEach { child ->
+            val dest = File(target, child.name)
+            if (child.isDirectory) copyInto(child, dest)
+            else if (child.isFile) child.copyTo(dest, overwrite = true)
         }
     }
 
