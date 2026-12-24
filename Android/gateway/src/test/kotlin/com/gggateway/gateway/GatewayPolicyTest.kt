@@ -11,7 +11,7 @@ import kotlin.test.assertTrue
 class GatewayPolicyTest {
     @Test fun upstreamTimeoutSettingsClampToSafeRanges() {
         val defaults = GatewayConfig()
-        assertEquals(75, defaults.headerTimeoutSeconds)
+        assertEquals(400, defaults.headerTimeoutSeconds)
         assertEquals(120, defaults.robinHeaderTimeoutSeconds)
         assertEquals(200, defaults.streamIdleTimeoutSeconds)
         val low = GatewayConfig(headerTimeoutSeconds = 1, robinHeaderTimeoutSeconds = 1, streamIdleTimeoutSeconds = 1).normalized()
@@ -19,7 +19,7 @@ class GatewayPolicyTest {
         assertEquals(30, low.robinHeaderTimeoutSeconds)
         assertEquals(30, low.streamIdleTimeoutSeconds)
         val high = GatewayConfig(headerTimeoutSeconds = 9_999, robinHeaderTimeoutSeconds = 9_999, streamIdleTimeoutSeconds = 9_999).normalized()
-        assertEquals(300, high.headerTimeoutSeconds)
+        assertEquals(600, high.headerTimeoutSeconds)
         assertEquals(300, high.robinHeaderTimeoutSeconds)
         assertEquals(600, high.streamIdleTimeoutSeconds)
     }
