@@ -8,7 +8,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -41,7 +40,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -107,6 +105,7 @@ internal fun ProxyScreen() {
     // 节点搜索与地区/协议筛选只在当前订阅内生效，切换订阅后重置。
     var nodeQuery by rememberSaveable(settings.id) { mutableStateOf("") }
     var filterByRegion by rememberSaveable(settings.id) { mutableStateOf(true) }
+    var showFilters by rememberSaveable(settings.id) { mutableStateOf(false) }
     var regionFilter by rememberSaveable(settings.id) { mutableStateOf("") }
     var protoFilter by rememberSaveable(settings.id) { mutableStateOf("") }
 
@@ -438,55 +437,82 @@ internal fun ProxyScreen() {
                         }
                     }
                     if (settings.nodes.size >= 8) {
-                        ProxyNodeSearch(query = nodeQuery, onQueryChange = { nodeQuery = it })
+                        val activeFilter = activeRegion.ifBlank { activeProto }
                         Row(
-                            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            FilterChip(
-                                selected = false,
-                                onClick = {
-                                    filterByRegion = !filterByRegion
-                                    regionFilter = ""
-                                    protoFilter = ""
-                                },
-                                label = {
-                                    Text(
-                                        if (filterByRegion) "按地区 ⇄" else "按协议 ⇄",
-                                        style = MaterialTheme.typography.labelSmall,
-                                    )
-                                },
+                            ProxyNodeSearch(
+                                query = nodeQuery,
+                                onQueryChange = { nodeQuery = it },
+                                modifier = Modifier.weight(1f),
                             )
-                            if (filterByRegion) {
-                                FilterChip(
-                                    selected = activeRegion.isEmpty(),
-                                    onClick = { regionFilter = "" },
-                                    label = { Text("全部 ${settings.nodes.size}", style = MaterialTheme.typography.labelSmall) },
+                            TextButton(
+                                onClick = { showFilters = !showFilters },
+                                contentPadding = PaddingValues(start = 8.dp),
+                            ) {
+                                Text(
+                                    when {
+                                        showFilters -> "收起 ▴"
+                                        activeFilter.isNotBlank() -> "分类 · $activeFilter ▾"
+                                        else -> "分类筛选 ▾"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
-                                regions.forEach { (name, nodes) ->
-                                    FilterChip(
-                                        selected = activeRegion == name,
-                                        onClick = { regionFilter = if (activeRegion == name) "" else name },
-                                        label = { Text("$name ${nodes.size}", style = MaterialTheme.typography.labelSmall) },
-                                    )
+                            }
+                        }
+                        if (showFilters) {
+                            val cells = buildList {
+                                add("全部" to settings.nodes.size)
+                                if (filterByRegion) {
+                                    regions.forEach { (name, nodes) -> add(name to nodes.size) }
+                                } else {
+                                    protocols.forEach { type -> add(type to settings.nodes.count { it.type == type }) }
                                 }
-                            } else {
-                                FilterChip(
-                                    selected = activeProto.isEmpty(),
-                                    onClick = { protoFilter = "" },
-                                    label = { Text("全部 ${settings.nodes.size}", style = MaterialTheme.typography.labelSmall) },
-                                )
-                                protocols.forEach { type ->
-                                    FilterChip(
-                                        selected = activeProto == type,
-                                        onClick = { protoFilter = if (activeProto == type) "" else type },
-                                        label = {
-                                            Text(
-                                                "$type ${settings.nodes.count { it.type == type }}",
-                                                style = MaterialTheme.typography.labelSmall,
+                            }
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    ModeOption("按地区", selected = filterByRegion, enabled = true) {
+                                        filterByRegion = true
+                                        regionFilter = ""
+                                        protoFilter = ""
+                                    }
+                                    ModeOption("按协议", selected = !filterByRegion, enabled = true) {
+                                        filterByRegion = false
+                                        regionFilter = ""
+                                        protoFilter = ""
+                                    }
+                                }
+                                cells.chunked(4).forEach { row ->
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        row.forEach { (name, count) ->
+                                            val selected = if (filterByRegion) {
+                                                if (name == "全部") activeRegion.isEmpty() else activeRegion == name
+                                            } else {
+                                                if (name == "全部") activeProto.isEmpty() else activeProto == name
+                                            }
+                                            CategoryCell(
+                                                name = name,
+                                                count = count,
+                                                selected = selected,
+                                                modifier = Modifier.weight(1f),
+                                                onClick = {
+                                                    if (filterByRegion) {
+                                                        regionFilter = if (name == "全部") "" else name
+                                                    } else {
+                                                        protoFilter = if (name == "全部") "" else name
+                                                    }
+                                                    showFilters = false
+                                                },
                                             )
-                                        },
-                                    )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -887,10 +913,10 @@ private fun SubscriptionRow(
 }
 
 @Composable
-private fun ProxyNodeSearch(query: String, onQueryChange: (String) -> Unit) {
+private fun ProxyNodeSearch(query: String, onQueryChange: (String) -> Unit, modifier: Modifier = Modifier) {
     val colors = MaterialTheme.colorScheme
     Surface(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.medium,
         color = colors.surface,
         border = BorderStroke(1.dp, colors.outlineVariant),
@@ -927,6 +953,44 @@ private fun ProxyNodeSearch(query: String, onQueryChange: (String) -> Unit) {
                     tint = colors.onSurfaceVariant,
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun CategoryCell(
+    name: String,
+    count: Int,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        onClick = onClick,
+        modifier = modifier,
+        shape = MaterialTheme.shapes.medium,
+        color = if (selected) colors.primaryContainer else colors.surfaceContainerLow,
+        border = BorderStroke(1.dp, if (selected) colors.primary.copy(alpha = 0.5f) else colors.outlineVariant),
+    ) {
+        Column(
+            Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 7.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(1.dp),
+        ) {
+            Text(
+                name,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                color = if (selected) colors.primary else colors.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                "$count",
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                color = if (selected) colors.primary else colors.onSurfaceVariant,
+            )
         }
     }
 }
@@ -1167,7 +1231,7 @@ private fun ProxyHelpDialog(settings: ProxySettings, onDismiss: () -> Unit) {
                 HelpSection("当前模式", modeText)
                 HelpSection(
                     "分类与筛选",
-                    "节点列表默认按地区自动分组（中国香港、新加坡、日本、美国等，按节点名称和服务器地址推断，识别不到归入「其它地区」）。点筛选行最左侧「按地区 ⇄」可切换为「按协议 ⇄」：协议指传输方式（trojan / vless / hysteria2 / vmess / ss 等），后面的数字是该类型节点数量；前 8 个节点起显示搜索框，可按名称、地址或协议搜索。地区与协议只是本地展示分类，不会改动节点与连接。",
+                    "节点列表默认按地区自动分组（中国香港、新加坡、日本、美国等，按节点名称和服务器地址推断，识别不到归入「其它地区」）。点搜索框右侧「分类筛选 ▾」可展开分类面板（每行 4 个），在面板里切换「按地区 / 按协议」；协议指传输方式（trojan / vless / hysteria2 / vmess / ss 等），后面的数字是该类型节点数量；前 8 个节点起显示搜索框，可按名称、地址或协议搜索。地区与协议只是本地展示分类，不会改动节点与连接。",
                 )
                 HelpSection(
                     "延迟与选择",
