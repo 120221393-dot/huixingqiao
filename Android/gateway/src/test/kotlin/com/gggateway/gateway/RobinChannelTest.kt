@@ -449,4 +449,25 @@ class RobinChannelTest {
             server.close()
         }
     }
+
+    @Test fun robinPromptMergesLongSystemIntoMainText() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val root = java.io.File.createTempFile("robin-prompt-test", "").apply { delete(); mkdirs() }
+        try {
+            val client = RobinClient(
+                GatewayState(GatewayPreferences()) {},
+                RuntimeLogStore(root, { GatewayConfig() }, scope),
+            )
+            val body = kotlinx.serialization.json.Json.parseToJsonElement("""
+                {"systemInstruction":{"parts":[{"text":"角色卡与世界书设定"}]},
+                 "contents":[{"role":"user","parts":[{"text":"本轮剧情输入"}]}]}
+            """.trimIndent()) as kotlinx.serialization.json.JsonObject
+            val (prompt, system) = client.buildRobinPrompt(body)
+            assertEquals("", system)
+            assertContains(prompt, "[System Instructions]\n角色卡与世界书设定\n\n本轮剧情输入")
+        } finally {
+            scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+            root.deleteRecursively()
+        }
+    }
 }

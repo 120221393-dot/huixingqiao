@@ -899,17 +899,24 @@ class RobinClient(
         }
     }
 
-    private fun buildRobinPrompt(body: JsonObject): Pair<String, String> {
+    /**
+     * 组装 Robin 主请求文本。
+     * 上游 Robin 的 protobuf 字段 29（systemText）对超长系统指令容易截断或弱化，
+     * 导致角色卡/世界书/写作规则丢失（模型回复「未提供角色卡/前文剧情」）。
+     * 按 Robin2API 参考实现把系统指令与对话一起拼入主请求文本（字段 1），systemText 留空。
+     */
+    internal fun buildRobinPrompt(body: JsonObject): Pair<String, String> {
         fun partsText(parts: List<JsonElement>): String = parts.mapNotNull { it["text"].text }.joinToString("")
         val system = partsText(body["systemInstruction"]["parts"].items).trim()
         val messages = body["contents"].items.mapNotNull { content ->
             val text = partsText(content["parts"].items).trim()
             if (text.isEmpty()) null else (content["role"].text ?: "user") to text
         }
-        if (messages.isEmpty()) return "" to system
-        val prompt = if (messages.size == 1 && messages[0].first == "user") messages[0].second
+        if (messages.isEmpty()) return system to ""
+        val dialogue = if (messages.size == 1 && messages[0].first == "user") messages[0].second
         else messages.joinToString("\n") { (role, text) -> (if (role == "model") "Assistant: " else "User: ") + text }
-        return prompt to system
+        val prompt = if (system.isEmpty()) dialogue else "[System Instructions]\n$system\n\n$dialogue"
+        return prompt to ""
     }
 
     private fun robinThinkingLevel(model: RobinModels.Spec, body: JsonObject): Int {
