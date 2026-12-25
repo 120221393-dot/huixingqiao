@@ -68,8 +68,9 @@ internal object ProxyLatency {
         _tunnelMillis.value = null
     }
 
-    /** 单个节点延迟：只统计 TCP 握手耗时（域名解析不计入），失败返回 -1。 */
+    /** 单个节点延迟：只统计 TCP 握手耗时（域名解析不计入），失败返回 -1；UDP 端口跳跃节点返回 -2（不适用 TCP 探测）。 */
     suspend fun measure(node: ProxyNode): Int = withContext(Dispatchers.IO) {
+        if (node.port <= 0) return@withContext -2
         val addresses = NodeDns.resolve(node.server)
         if (addresses.isEmpty()) return@withContext -1
         // IPv4 优先，IPv6 节点在只有 IPv4 的网络下也能尽快切换/失败

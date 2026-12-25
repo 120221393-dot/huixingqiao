@@ -104,19 +104,24 @@ internal fun ProxyScreen() {
     var pendingRename by remember { mutableStateOf<ProxySettings?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
     var messageError by remember { mutableStateOf(false) }
-    // 节点搜索与协议筛选只在当前订阅内生效，切换订阅后重置。
+    // 节点搜索与地区/协议筛选只在当前订阅内生效，切换订阅后重置。
     var nodeQuery by rememberSaveable(settings.id) { mutableStateOf("") }
+    var filterByRegion by rememberSaveable(settings.id) { mutableStateOf(true) }
+    var regionFilter by rememberSaveable(settings.id) { mutableStateOf("") }
     var protoFilter by rememberSaveable(settings.id) { mutableStateOf("") }
 
+    val regions = remember(settings.nodes) { ProxyRegions.group(settings.nodes) }
     val protocols = remember(settings.nodes) { settings.nodes.map { it.type }.distinct().sorted() }
+    val activeRegion = regionFilter.takeIf { name -> regions.any { it.first == name } }.orEmpty()
     val activeProto = protoFilter.takeIf { it in protocols }.orEmpty()
     val query = nodeQuery.trim()
-    val visibleNodes = remember(settings.nodes, query, activeProto) {
-        if (query.isEmpty() && activeProto.isEmpty()) {
+    val visibleNodes = remember(settings.nodes, query, activeRegion, activeProto) {
+        if (query.isEmpty() && activeRegion.isEmpty() && activeProto.isEmpty()) {
             settings.nodes
         } else {
             settings.nodes.filter { node ->
-                (activeProto.isEmpty() || node.type == activeProto) &&
+                (activeRegion.isEmpty() || ProxyRegions.of(node) == activeRegion) &&
+                    (activeProto.isEmpty() || node.type == activeProto) &&
                     (query.isEmpty() ||
                         node.label.contains(query, ignoreCase = true) ||
                         node.detail.contains(query, ignoreCase = true) ||
@@ -124,8 +129,11 @@ internal fun ProxyScreen() {
             }
         }
     }
+    val sections = remember(visibleNodes, filterByRegion) {
+        if (filterByRegion) ProxyRegions.group(visibleNodes) else listOf("" to visibleNodes)
+    }
     val allTimedOut = testing.isEmpty() && settings.nodes.isNotEmpty() &&
-        settings.nodes.all { (latency[it.tag] ?: 0) < 0 }
+        settings.nodes.filter { it.port > 0 }.all { (latency[it.tag] ?: 0) == -1 }
 
     fun startService() {
         runCatching { ContextCompat.startForegroundService(context, ProxyVpnService.start(context)) }
@@ -436,21 +444,50 @@ internal fun ProxyScreen() {
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             FilterChip(
-                                selected = activeProto.isEmpty(),
-                                onClick = { protoFilter = "" },
-                                label = { Text("全部 ${settings.nodes.size}", style = MaterialTheme.typography.labelSmall) },
+                                selected = false,
+                                onClick = {
+                                    filterByRegion = !filterByRegion
+                                    regionFilter = ""
+                                    protoFilter = ""
+                                },
+                                label = {
+                                    Text(
+                                        if (filterByRegion) "按地区 ⇄" else "按协议 ⇄",
+                                        style = MaterialTheme.typography.labelSmall,
+                                    )
+                                },
                             )
-                            protocols.forEach { type ->
+                            if (filterByRegion) {
                                 FilterChip(
-                                    selected = activeProto == type,
-                                    onClick = { protoFilter = if (activeProto == type) "" else type },
-                                    label = {
-                                        Text(
-                                            "$type ${settings.nodes.count { it.type == type }}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                        )
-                                    },
+                                    selected = activeRegion.isEmpty(),
+                                    onClick = { regionFilter = "" },
+                                    label = { Text("全部 ${settings.nodes.size}", style = MaterialTheme.typography.labelSmall) },
                                 )
+                                regions.forEach { (name, nodes) ->
+                                    FilterChip(
+                                        selected = activeRegion == name,
+                                        onClick = { regionFilter = if (activeRegion == name) "" else name },
+                                        label = { Text("$name ${nodes.size}", style = MaterialTheme.typography.labelSmall) },
+                                    )
+                                }
+                            } else {
+                                FilterChip(
+                                    selected = activeProto.isEmpty(),
+                                    onClick = { protoFilter = "" },
+                                    label = { Text("全部 ${settings.nodes.size}", style = MaterialTheme.typography.labelSmall) },
+                                )
+                                protocols.forEach { type ->
+                                    FilterChip(
+                                        selected = activeProto == type,
+                                        onClick = { protoFilter = if (activeProto == type) "" else type },
+                                        label = {
+                                            Text(
+                                                "$type ${settings.nodes.count { it.type == type }}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                            )
+                                        },
+                                    )
+                                }
                             }
                         }
                     }
@@ -474,21 +511,26 @@ internal fun ProxyScreen() {
                 }
             }
 
-            items(visibleNodes, key = { "node-${it.tag}" }) { node ->
-                val selected = node.tag == settings.highlightedTag
-                ProxyNodeRow(
-                    node = node,
-                    selected = selected,
-                    millis = latency[node.tag],
-                    testing = node.tag in testing,
-                    onClick = {
-                        if (settings.autoSelect || settings.selectedTag != node.tag) {
-                            ProxyStore.select(node.tag)
-                            restartIfRunning()
-                        }
-                    },
-                    onMeasure = { scope.launch { ProxyLatency.measureOne(node) } },
-                )
+            sections.forEach { (region, nodes) ->
+                if (region.isNotBlank()) {
+                    item(key = "region-$region") { RegionHeader(region, nodes.size) }
+                }
+                items(nodes, key = { "node-${it.tag}" }) { node ->
+                    val selected = node.tag == settings.highlightedTag
+                    ProxyNodeRow(
+                        node = node,
+                        selected = selected,
+                        millis = latency[node.tag],
+                        testing = node.tag in testing,
+                        onClick = {
+                            if (settings.autoSelect || settings.selectedTag != node.tag) {
+                                ProxyStore.select(node.tag)
+                                restartIfRunning()
+                            }
+                        },
+                        onMeasure = { scope.launch { ProxyLatency.measureOne(node) } },
+                    )
+                }
             }
 
             if (visibleNodes.isEmpty()) {
@@ -890,6 +932,32 @@ private fun ProxyNodeSearch(query: String, onQueryChange: (String) -> Unit) {
 }
 
 @Composable
+private fun RegionHeader(name: String, count: Int) {
+    val colors = MaterialTheme.colorScheme
+    Row(
+        Modifier.fillMaxWidth().padding(start = 2.dp, end = 2.dp, top = 4.dp, bottom = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            name,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = colors.primary,
+        )
+        Surface(shape = RoundedCornerShape(5.dp), color = colors.surfaceContainerHigh) {
+            Text(
+                "$count",
+                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.onSurfaceVariant,
+            )
+        }
+        HorizontalDivider(modifier = Modifier.weight(1f), color = colors.outlineVariant)
+    }
+}
+
+@Composable
 private fun ProxyNodeRow(
     node: ProxyNode,
     selected: Boolean,
@@ -953,6 +1021,7 @@ private fun LatencyBadge(millis: Int?, testing: Boolean, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val tint = when {
         testing || millis == null -> colors.onSurfaceVariant
+        millis == -2 -> colors.tertiary
         millis < 0 -> colors.error
         else -> latencyColor(millis, colors)
     }
@@ -960,7 +1029,11 @@ private fun LatencyBadge(millis: Int?, testing: Boolean, onClick: () -> Unit) {
         onClick = onClick,
         enabled = !testing,
         shape = RoundedCornerShape(7.dp),
-        color = if (millis != null && millis >= 0) tint.copy(alpha = 0.12f) else colors.surfaceContainerHigh,
+        color = when {
+            millis != null && millis >= 0 -> tint.copy(alpha = 0.12f)
+            millis == -2 -> colors.tertiaryContainer
+            else -> colors.surfaceContainerHigh
+        },
     ) {
         Box(
             Modifier.widthIn(min = 50.dp).padding(horizontal = 8.dp, vertical = 5.dp),
@@ -969,6 +1042,7 @@ private fun LatencyBadge(millis: Int?, testing: Boolean, onClick: () -> Unit) {
             when {
                 testing -> CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 2.dp)
                 millis == null -> Text("测速", style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
+                millis == -2 -> Text("UDP", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Medium, color = colors.tertiary)
                 millis < 0 -> Text("超时", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Medium, color = colors.error)
                 else -> Text("$millis ms", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = tint)
             }
@@ -1092,8 +1166,12 @@ private fun ProxyHelpDialog(settings: ProxySettings, onDismiss: () -> Unit) {
                 )
                 HelpSection("当前模式", modeText)
                 HelpSection(
+                    "分类与筛选",
+                    "节点列表默认按地区自动分组（中国香港、新加坡、日本、美国等，按节点名称和服务器地址推断，识别不到归入「其它地区」）。点筛选行最左侧「按地区 ⇄」可切换为「按协议 ⇄」：协议指传输方式（trojan / vless / hysteria2 / vmess / ss 等），后面的数字是该类型节点数量；前 8 个节点起显示搜索框，可按名称、地址或协议搜索。地区与协议只是本地展示分类，不会改动节点与连接。",
+                )
+                HelpSection(
                     "延迟与选择",
-                    "延迟为到节点端口的 TCP 握手耗时（域名解析不计入），全部测速时同时进行，点节点右侧数值可单独重测；hysteria2 为 UDP 协议，其 TCP 握手仅供参考。连接后的「隧道延迟」是经代理访问探测地址的完整耗时。规则模式下点选节点会把它设为主策略组的出口（取代自动选择），点「自动选择」可恢复由 url-test 自动择优；全局模式下点选节点即全局出口。切换节点或模式时若代理已连接会自动重连。订阅与节点只保存在本机。",
+                    "延迟为到节点端口的 TCP 握手耗时（域名解析不计入），全部测速时同时进行，点节点右侧数值可单独重测；hysteria2 为 UDP 协议，其 TCP 握手仅供参考；使用端口跳跃的 hysteria2 节点会显示「UDP」而非超时，不代表节点不可用。连接后的「隧道延迟」是经代理访问探测地址的完整耗时。规则模式下点选节点会把它设为主策略组的出口（取代自动选择），点「自动选择」可恢复由 url-test 自动择优；全局模式下点选节点即全局出口。切换节点或模式时若代理已连接会自动重连。订阅与节点只保存在本机。",
                 )
             }
         },

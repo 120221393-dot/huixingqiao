@@ -21,7 +21,18 @@ internal data class ProxyNode(
     val outbound: JSONObject,
 ) {
     val label: String get() = tag
-    val detail: String get() = "$server:$port"
+    /** 端口跳跃（Hysteria2）节点没有单一端口，展示端口区间而不是误导性的 ":0"。 */
+    val detail: String
+        get() {
+            if (port > 0) return "$server:$port"
+            val ranges = outbound.optJSONArray("server_ports")
+            if (ranges != null && ranges.length() > 0) {
+                val first = ranges.optString(0).replace(':', '-')
+                val suffix = if (ranges.length() > 1) " 等 ${ranges.length()} 段" else ""
+                return "$server:$first$suffix"
+            }
+            return server
+        }
 }
 
 internal object ProxyConfig {
