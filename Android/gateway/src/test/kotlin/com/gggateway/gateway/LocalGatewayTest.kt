@@ -92,7 +92,7 @@ class LocalGatewayTest {
         fixture(emptyList()) { service ->
             val lists = service.request("/v1beta/models")
             assertEquals(200, lists.statusCode())
-            assertContains(lists.body(), "models/pg-gemini-4-neon")
+            assertContains(lists.body(), "models/pg-gemini-4-hydrogen")
             assertEquals(200, service.request("/v1/models").statusCode())
             assertTrue(service.captures.summaries.value.none { it.clientPath.endsWith("/models") })
             assertEquals(200, service.request("/v1beta/models", bearer = "placeholder").statusCode())

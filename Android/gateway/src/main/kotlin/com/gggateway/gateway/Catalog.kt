@@ -20,6 +20,8 @@ data class CatalogModel(
     val prefix: String = "pg-",
 ) {
     val id: String get() = "$prefix$name"
+    /** 最低订阅等级标记（供 /v1/models 与客户端按等级展示）：free / pro / ultra。 */
+    val minimumTierName: String get() = minimumTier?.quotaTier?.name?.lowercase() ?: "free"
     val totalOutput: Long? get() = continuationLimit ?: outputLimit
     val effectiveRequiresPaidPlan: Boolean
         get() = requiresPaidPlan ?: Catalog.builtInRequiresPaidPlan(name)
@@ -318,12 +320,13 @@ data class Catalog(
                     entries[candidate.name] = CatalogEntry(model, if (eligible) ids + account.id else ids)
                 }
             }
-            if (defaults && loggedIn.isEmpty()) return Catalog(builtIn.map { CatalogEntry(it.copy(minimumTier = null, requiresPaidPlan = false), emptySet()) }, true, vertexModels)
+            // 未登录账号时仍保留内置目录的等级标记，避免免费账号误以为 Neon/Carbon 可用。
+            if (defaults && loggedIn.isEmpty()) return Catalog(builtIn.map { CatalogEntry(it, emptySet()) }, true, vertexModels)
             return Catalog(entries.values.sortedBy { it.model.name }, defaults, vertexModels)
         }
 
         private val builtIn = listOf("gemini-3-flash-preview", "gemini-3.1-flash-lite", "gemini-3.1-pro-preview",
-            "gemini-3.5-flash-lite", "gemini-3.7-flash", "gemini-3.8-flash",
+            "gemini-3.5-flash-lite", "gemini-3.8-flash",
             "gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon", "gemini-helium").map { name ->
             val limit = when (name) {
                 "gemini-4-carbon" -> 32_768L
@@ -352,13 +355,18 @@ data class Catalog(
             ApiProtocol.GEMINI -> objectOf("name" to value("models/${model.id}"), "baseModelId" to value(model.name),
                 "displayName" to value(model.displayName), "version" to value(model.version), "description" to value(model.description),
                 "inputTokenLimit" to value(model.inputLimit), "outputTokenLimit" to value(model.totalOutput),
+                "minimumTier" to value(model.minimumTierName),
+                "requiresPaidPlan" to value(model.effectiveRequiresPaidPlan),
                 "supportedGenerationMethods" to wireList(value("generateContent"), value("streamGenerateContent")))
             else -> objectOf("id" to value(model.id), "object" to value("model"), "created" to value(1_700_000_000),
                 "owned_by" to value(when (model.prefix) {
                     VertexModels.PREFIX -> "google-vertex-express"
                     GeminiApiModels.PREFIX -> "google-aistudio-free"
+                    RobinModels.PREFIX -> "google-robin"
                     else -> "google-aistudio-playground"
                 }),
+                "minimum_tier" to value(model.minimumTierName),
+                "requires_paid_plan" to value(model.effectiveRequiresPaidPlan),
                 "context_length" to value(model.inputLimit), "max_output_tokens" to value(model.totalOutput))
         }
     }

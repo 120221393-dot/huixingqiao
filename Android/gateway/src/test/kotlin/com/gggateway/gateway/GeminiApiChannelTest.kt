@@ -44,17 +44,19 @@ class GeminiApiChannelTest {
         assertNull(GeminiApiModels.resolve("gemini-3.8-flash"))
 
         val names = GeminiApiModels.list().map { it.name }
-        assertTrue("gemini-3.7-flash" in names)
+        assertTrue("gemini-3.6-flash" in names)
+        assertTrue("gemini-3.7-flash" !in names)
         assertTrue("gemini-3.5-flash-lite" in names)
-        val flash37 = assertNotNull(GeminiApiModels.resolve("ai-gemini-3.7-flash-high"))
-        assertEquals("gemini-3.7-flash", flash37.model.name)
-        assertEquals("HIGH", flash37.thinking)
+        val flash36 = assertNotNull(GeminiApiModels.resolve("ai-gemini-3.6-flash-high"))
+        assertEquals("gemini-3.6-flash", flash36.model.name)
+        assertEquals("HIGH", flash36.thinking)
         assertTrue("MINIMAL" in assertNotNull(GeminiApiModels.resolve("ai-gemini-3.5-flash-lite-low")).model.effectiveThinkingLevels)
 
         val catalog = Catalog.merge(emptyList(), GeminiApiModels.list())
         val ids = catalog.allModels.map { it.id }
         assertTrue("ai-gemini-3.8-flash" in ids)
-        assertTrue("pg-gemini-4-neon" in ids, "account-pool model must stay listed")
+        assertTrue("pg-gemini-4-hydrogen" in ids, "account-pool model must stay listed")
+        assertTrue("pg-gemini-4-neon" !in ids, "no-account catalog must not advertise Pro-only pg models")
         assertNull(catalog.resolve("ai-gemini-3.8-flash"), "ai- ids are not account-pool models")
     }
 
@@ -70,7 +72,7 @@ class GeminiApiChannelTest {
         assertEquals(500, lite.rpd)
 
         assertContains(GeminiApiModels.quotaSummary("gemini-3.8-flash"), "20 次/天")
-        assertContains(GeminiApiModels.quotaSummary("gemini-3.7-flash"), "20 次/天")
+        assertContains(GeminiApiModels.quotaSummary("gemini-3.6-flash"), "20 次/天")
         assertContains(GeminiApiModels.quotaSummary("gemini-3-flash-preview"), "20 次/天")
         assertContains(GeminiApiModels.quotaSummary("gemini-3.5-flash-lite"), "500 次/天")
     }
@@ -119,7 +121,7 @@ class GeminiApiChannelTest {
             val models = service.request("/v1/models")
             assertEquals(200, models.statusCode())
             assertContains(models.body(), "\"ai-gemini-3.8-flash\"")
-            assertContains(models.body(), "\"pg-gemini-4-neon\"")
+            assertContains(models.body(), "\"pg-gemini-4-hydrogen\"")
 
             val reply = service.request("/v1/chat/completions",
                 """{"model":"ai-gemini-3.8-flash","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hi"}]}""")
@@ -196,7 +198,7 @@ class GeminiApiChannelTest {
             val models = service.request("/v1/models")
             assertEquals(200, models.statusCode())
             assertTrue(!models.body().contains("ai-"), "no ai- models should be advertised without keys")
-            assertContains(models.body(), "pg-gemini-4-neon")
+            assertContains(models.body(), "pg-gemini-4-hydrogen")
 
             val reply = service.request("/v1/chat/completions",
                 """{"model":"ai-gemini-3.8-flash","messages":[{"role":"user","content":"hi"}]}""")

@@ -42,7 +42,8 @@ class VertexChannelTest {
         // Newer Gemini 3.x Flash versions must be listed without needing a passthrough-only workaround.
         val listed = VertexModels.list().map { it.name }.toSet()
         assertTrue("gemini-3.8-flash" in listed)
-        assertTrue("gemini-3.7-flash" in listed)
+        assertTrue("gemini-3.7-flash" !in listed)
+        assertTrue("gemini-4-argon" !in listed)
         assertTrue("gemini-3.5-flash-lite" in listed)
         assertTrue("gemini-4-neon" in listed && "gemini-4-hydrogen" in listed && "gemini-helium" in listed)
         val flash = assertNotNull(VertexModels.resolve("ver-gemini-3.7-flash-high"))
@@ -59,18 +60,19 @@ class VertexChannelTest {
 
         val catalog = Catalog.merge(emptyList(), VertexModels.list())
         val ids = catalog.allModels.map { it.id }
-        assertTrue("pg-gemini-4-neon" in ids, "account-pool model must stay listed")
-        assertTrue("ver-gemini-4-argon" in ids, "vertex model must be merged into the same list")
+        assertTrue("pg-gemini-4-hydrogen" in ids, "account-pool model must stay listed")
+        assertTrue("pg-gemini-4-neon" !in ids, "no-account catalog must not advertise Pro-only pg models")
+        assertTrue("ver-gemini-4-carbon" in ids, "vertex model must be merged into the same list")
         assertTrue("ver-gemini-3.1-flash-lite" in ids)
 
         val openAi = catalog.list(ApiProtocol.OPENAI, emptyMap())["data"].items.mapNotNull { it["id"].text }
-        assertTrue("ver-gemini-4-argon" in openAi && "pg-gemini-4-neon" in openAi)
-        val vertexEntry = catalog.list(ApiProtocol.OPENAI, emptyMap())["data"].items.single { it["id"].text == "ver-gemini-4-argon" }
+        assertTrue("ver-gemini-4-carbon" in openAi && "pg-gemini-4-hydrogen" in openAi)
+        val vertexEntry = catalog.list(ApiProtocol.OPENAI, emptyMap())["data"].items.single { it["id"].text == "ver-gemini-4-carbon" }
         assertEquals(1_048_576L, vertexEntry["context_length"].long)
 
         val gemini = catalog.list(ApiProtocol.GEMINI, emptyMap())["models"].items.mapNotNull { it["name"].text }
-        assertTrue("models/ver-gemini-4-argon" in gemini)
-        assertTrue("models/pg-gemini-4-neon" in gemini)
+        assertTrue("models/ver-gemini-4-carbon" in gemini)
+        assertTrue("models/pg-gemini-4-hydrogen" in gemini)
 
         // ver- ids never resolve through the account-pool catalog.
         assertNull(catalog.resolve("ver-gemini-4-argon"))
@@ -131,8 +133,8 @@ class VertexChannelTest {
         withGateway(keys, upstream) { service ->
             val models = service.request("/v1/models")
             assertEquals(200, models.statusCode())
-            assertContains(models.body(), "\"ver-gemini-4-argon\"")
-            assertContains(models.body(), "\"pg-gemini-4-neon\"")
+            assertContains(models.body(), "\"ver-gemini-4-carbon\"")
+            assertContains(models.body(), "\"pg-gemini-4-hydrogen\"")
 
             val reply = service.request("/v1/chat/completions",
                 """{"model":"ver-gemini-3.1-flash-lite","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hi"}]}""")
@@ -358,7 +360,7 @@ class VertexChannelTest {
             val models = service.request("/v1/models")
             assertEquals(200, models.statusCode())
             assertTrue(!models.body().contains("ver-"), "no ver- models should be advertised without keys")
-            assertContains(models.body(), "pg-gemini-4-neon")
+            assertContains(models.body(), "pg-gemini-4-hydrogen")
 
             val reply = service.request("/v1/chat/completions",
                 """{"model":"ver-gemini-3.1-flash-lite","messages":[{"role":"user","content":"hi"}]}""")
@@ -603,5 +605,23 @@ class VertexChannelTest {
         } finally {
             upstream.close()
         }
+    }
+
+    @Test fun catalogDetailsExposeMinimumTierForPaidModels() {
+        val catalog = Catalog.merge(emptyList(), VertexModels.list())
+        val openAi = catalog.list(ApiProtocol.OPENAI, emptyMap())["data"].items
+        val verNeon = openAi.single { it["id"].text == "ver-gemini-4-neon" }
+        assertEquals("pro", verNeon["minimum_tier"].text)
+        assertEquals(true, verNeon["requires_paid_plan"].boolean)
+        val pgHydrogen = openAi.single { it["id"].text == "pg-gemini-4-hydrogen" }
+        assertEquals("free", pgHydrogen["minimum_tier"].text)
+        assertEquals(false, pgHydrogen["requires_paid_plan"].boolean)
+
+        // 即使没有登录账号，内置目录也必须保留 Neon/Carbon 的等级标记。
+        val carbon = Catalog.details(catalog.requestEntry("gemini-4-carbon")!!.model, ApiProtocol.OPENAI)
+        assertEquals("ultra", carbon["minimum_tier"].text)
+        assertEquals(true, carbon["requires_paid_plan"].boolean)
+        val gemini = catalog.list(ApiProtocol.GEMINI, emptyMap())["models"].items
+        assertEquals("pro", gemini.single { it["name"].text == "models/ver-gemini-4-neon" }["minimumTier"].text)
     }
 }
