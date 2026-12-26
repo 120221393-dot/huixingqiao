@@ -16,7 +16,7 @@
 
 汇星桥把手机变成一台本地大模型网关：把多个 Gemini 渠道汇总成统一的 OpenAI / Gemini 兼容接口，供酒馆（SillyTavern）等客户端调用。
 
-> 本仓库仅维护 **Android** 版本；基于 [GGGateway](https://github.com/GoldenglowMeow/GGGateway)（AGPL-3.0）修改，iOS 部分已移除。
+> 本仓库以 **Android** 版本为主；另在 `feat/desktop` 分支提供 Windows 桌面版（`desktop/`，Compose Desktop + sing-box TUN 代理，详见 [desktop/README.md](desktop/README.md)）。基于 [GGGateway](https://github.com/GoldenglowMeow/GGGateway)（AGPL-3.0）修改，iOS 部分已移除。
 
 ## 下载安装
 
@@ -63,6 +63,7 @@
 
 ```text
 Android/       Android 工程（Kotlin + Jetpack Compose；app 界面 + gateway 引擎）
+desktop/       桌面版（Windows · Compose Desktop，复用 Android/gateway 引擎 + sing-box TUN 代理）
 shared/        共享资源（应用图标、Playground 网页挂钩脚本、站点 Key）
 release-kit/   一键发版脚本（创建 Release 并上传 APK）
 LICENSE        GNU AGPL-3.0
