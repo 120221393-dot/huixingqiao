@@ -92,8 +92,8 @@ class VertexChannelTest {
             val response = service.request("/v1/models")
             assertEquals(200, response.statusCode())
             val ids = parseJson(response.body())["data"].items.mapNotNull { it["id"].text }
-            assertContains(ids, "fusion-gemini-4-argon")
             assertContains(ids, "fusion-gemini-3.8-flash")
+            assertTrue("fusion-gemini-4-argon" !in ids, "4.x 仅 Vertex 侧提供 carbon，单渠道 argon 不应融合")
             assertContains(ids, "pg-gemini-3.8-flash")
             assertContains(ids, "ver-gemini-3.8-flash")
             val fused = parseJson(response.body())["data"].items.single { it["id"].text == "fusion-gemini-3.8-flash" }

@@ -18,6 +18,7 @@
 | 代理：**TUN 模式**（`tun` 入站 + `auto_route` / `strict_route` / `stack: mixed`，DNS `hijack-dns`，IPv4 + IPv6） | ✅ 配置经 `sing-box check` 校验；实际启动需 **管理员权限** |
 | 系统托盘（显示主窗口 / 启停本地网关 / 退出，关闭窗口最小化到托盘） | ✅ 自检 + 启动冒烟通过 |
 | 单实例（重复启动时唤起已有窗口并退出新进程） | ✅ 自检 + 双进程实测通过 |
+| **融合模式**（把 `pg-` / `ver-` / `rb-` / `ai-` 中同名模型合并为 `fusion-<模型>`，后台每次请求随机挑选一个可用渠道） | ✅ 概览页开关，即时生效 |
 
 > 关于 TUN：Windows 上创建 TUN 虚拟网卡需要管理员权限。普通权限启动应用时，代理页的 TUN 开关保持开启会明确提示并拒绝启动；关闭 TUN 仍可使用 `127.0.0.1:2080` 本地混合端口。右键 `HuixingqiaoDesktop.exe` →「以管理员身份运行」即可使用 TUN 全局代理（系统流量经隧道）。
 
@@ -55,6 +56,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify-desktop.ps1 -
 | TUN 端到端实测 | `--tun-e2e`（`-Tun`） | 需要管理员权限：本地 mock SOCKS5 上游 + 真实 sing-box TUN 启动，向 `203.0.113.10:80` 发起原始 TCP 请求，校验流量确实经 TUN → mock 并返回 `TUN_ROUTED_OK!` |
 
 结果写入 `%TEMP%\hxq-verify-results\`，末尾输出 PASS / FAIL 汇总；全部通过退出码为 0。缓存目录默认 `%LOCALAPPDATA%\HuixingqiaoVerify`，可用 `-HomeDir` 或 `HXQ_VERIFY_HOME` 覆盖；离线环境可设置 `HXQ_SINGBOX_PATH` / `HXQ_SINGBOX_ZIP` / `HXQ_WINTUN_ZIP` / `HXQ_JCEF_TARBALL`。运行时 classpath 缓存在 `desktop/build/runtime-classpath.txt`，加 `-SkipBuild` 可直接复用。
+
+### 融合模式（`fusion-` 模型）
+
+- 概览页「本地服务」里打开「融合模式」开关（设置写入 `settings.json` 的 `config.fusionMode`，即时生效，无需重启服务）。
+- 开启后，若同一个基础模型在至少两个已启用渠道（`pg-` Playground、`ver-` Vertex Express、`rb-` Robin、`ai-` Gemini API 免费 Key）都可用，`/v1/models` 与模型目录会多出一个 `fusion-<基础模型>` 虚拟模型（`owned_by=fusion`，思考档位取各渠道并集）。
+- 调用 `fusion-<模型>` 时，后台在该模型当前可用的渠道里随机选一个，并把请求换成对应渠道的真实模型规格执行；同一个请求内不会中途换渠道，流式请求同样只走选中的那个渠道。可用渠道不足或该思考档位没有渠道支持时返回 400/404。
+- 原渠道模型 ID（`pg-*`、`ver-*`、`rb-*`、`ai-*`）继续照常可用；关闭融合模式后 `fusion-` 模型立即从列表中消失并拒绝请求（404），无需重启。
+- 引擎自检与自动化测试：`:gateway:test` 的 `FusionTest`（融合清单 / 思考档位 / 目录合并）与 `FusionRoutingTest`（模拟 `ai-` 与 `ver-` 双渠道，20 次 `fusion-` 请求确认两边都被随机命中、原渠道 ID 可用、关闭后 404）。
 
 ### 内嵌 Chromium（pg- 渠道）
 
