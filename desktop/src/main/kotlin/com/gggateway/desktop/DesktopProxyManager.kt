@@ -468,7 +468,11 @@ internal class DesktopProxyManager(private val scope: CoroutineScope, private va
 
     private suspend fun ensureCore(): Boolean = withContext(Dispatchers.IO) {
         val exe = paths.singBoxExe
-        if (exe.isFile && exe.length() > 0L) return@withContext true
+        if (exe.isFile && exe.length() > 0L) {
+            // 旧版本/离线拷贝可能只有 sing-box.exe 而没有 wintun.dll，TUN 启动前补齐
+            if (!File(paths.singBoxDir, "wintun.dll").isFile) ensureWintun()
+            return@withContext true
+        }
         val envPath = System.getenv("HXQ_SINGBOX_PATH")?.trim().orEmpty()
         if (envPath.isNotEmpty()) {
             val src = File(envPath)
@@ -476,12 +480,14 @@ internal class DesktopProxyManager(private val scope: CoroutineScope, private va
                 message.value = "HXQ_SINGBOX_PATH 指向的文件不存在：$envPath"
                 return@withContext false
             }
+            val hasWintun = File(src.parentFile, "wintun.dll").isFile
             runCatching {
                 src.copyTo(exe, overwrite = true)
                 for (extra in listOf("wintun.dll", "libcronet.dll")) {
                     File(src.parentFile, extra).takeIf { it.isFile }?.copyTo(File(paths.singBoxDir, extra), overwrite = true)
                 }
             }.onFailure { message.value = "复制 sing-box 内核失败：${it.message}"; return@withContext false }
+            if (!hasWintun) ensureWintun()
             return@withContext true
         }
         // 支持离线安装：HXQ_SINGBOX_ZIP 指向本地 sing-box-*-windows-amd64.zip 时跳过联网下载

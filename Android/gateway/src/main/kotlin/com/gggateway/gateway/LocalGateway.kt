@@ -281,7 +281,13 @@ class LocalGateway(
             if (status.value != GatewayPhase.RUNNING) throw GatewayFailure(503, "本地服务正在启动，正在加载模型目录。")
             // All channels are listed by the same /v1/models and /v1beta/models endpoints.
             val extraModels = vertex?.models().orEmpty() + robin?.models().orEmpty() + geminiApi?.models().orEmpty()
-            val catalog = upstream.catalog().let { if (extraModels.isEmpty()) it else it.copy(vertexModels = extraModels) }
+            val baseCatalog = upstream.catalog().let { if (extraModels.isEmpty()) it else it.copy(vertexModels = extraModels) }
+            val catalog = if (config.fusionMode) {
+                val pgAvailable = baseCatalog.entries
+                    .filter { it.requiresTier == null && it.accountIds.isNotEmpty() }
+                    .map { it.model }
+                baseCatalog.copy(fusionEntries = FusionModels.build(pgAvailable, extraModels))
+            } else baseCatalog
             if (method == HttpMethod.Get && path.trimEnd('/') in setOf("/v1/models", "/v1beta/models")) {
                 val payload = try { catalog.list(protocol, query) } catch (error: IllegalArgumentException) { throw GatewayFailure(400, error.message.orEmpty()) }
                 call.json(payload)
@@ -320,6 +326,12 @@ class LocalGateway(
      * account-pool catalog exactly as before.
      */
     private fun resolveModel(name: String, catalog: Catalog): ModelSpec {
+        if (FusionModels.isFusionName(name)) {
+            if (!state.snapshot.config.fusionMode) {
+                throw GatewayFailure(404, "Unknown model: ${diagnosticField(name, 256)}（融合模式未开启）")
+            }
+            return catalog.resolve(name) ?: throw GatewayFailure(404, "Unknown fusion model: ${diagnosticField(name, 256)}")
+        }
         if (VertexModels.isVertexName(name)) {
             val client = vertex ?: throw GatewayFailure(503, "Vertex Express 渠道未启用。")
             return VertexModels.resolve(name) ?: throw GatewayFailure(404, "Unknown model: ${diagnosticField(name, 256)}")
@@ -338,6 +350,25 @@ class LocalGateway(
     private fun isVertexModel(spec: ModelSpec): Boolean = spec.model.prefix == VertexModels.PREFIX
     private fun isRobinModel(spec: ModelSpec): Boolean = spec.model.prefix == RobinModels.PREFIX
     private fun isGeminiApiModel(spec: ModelSpec): Boolean = spec.model.prefix == GeminiApiModels.PREFIX
+
+    /** 融合模式：为 `fusion-<model>` 随机挑选一个可用渠道，并换成该渠道的真实模型规格。 */
+    private fun fusionSpec(catalog: Catalog, spec: ModelSpec): ModelSpec {
+        val entry = catalog.fusionEntries.firstOrNull { it.model.name == spec.model.name }
+            ?: throw GatewayFailure(404, "Unknown fusion model: ${diagnosticField(spec.requestId, 256)}")
+        val channel = entry.pick(spec.thinking) ?: throw GatewayFailure(
+            400,
+            "融合模型 ${FusionModels.displayId(spec.model.name)} 没有" +
+                (if (spec.thinking != null) "支持思考等级 ${spec.thinking} " else "可用的") + "渠道",
+        )
+        val base = entry.model.name
+        val resolved = when (channel) {
+            FusionChannel.PLAYGROUND -> catalog.resolve("pg-$base")
+            FusionChannel.VERTEX -> VertexModels.resolve("ver-$base")
+            FusionChannel.ROBIN -> robin?.resolve("rb-$base")
+            FusionChannel.GEMINI_API -> GeminiApiModels.resolve("ai-$base")
+        } ?: throw GatewayFailure(502, "融合模型渠道解析失败：${channel.prefix}$base")
+        return resolved.copy(requestId = spec.requestId, thinking = spec.thinking ?: resolved.thinking)
+    }
 
     private fun target(path: String): MatchResult? = GatewayRoutePath.parseGeminiAction(path)
 
@@ -388,7 +419,9 @@ class LocalGateway(
                 val delivery = requestedDelivery ?: if (request["stream"].boolean == true) Delivery.SSE else Delivery.ONE
                 val safeName = diagnosticField(name, 256)
                 trace.update { it.copy(model = safeName, delivery = delivery.label) }
-                val spec = resolveModel(name, catalog)
+                val spec = resolveModel(name, catalog).let { resolved ->
+                    if (resolved.model.prefix == FusionModels.PREFIX) fusionSpec(catalog, resolved) else resolved
+                }
                 val vSpec = if (isVertexModel(spec)) spec else null
                 val rSpec = if (isRobinModel(spec)) spec else null
                 val aiSpec = if (isGeminiApiModel(spec)) spec else null

@@ -32,6 +32,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -48,15 +49,18 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.window.Window
+import androidx.compose.ui.window.WindowPosition
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.gggateway.gateway.AccountCookieSource
 import com.gggateway.gateway.GatewayPhase
 import com.gggateway.gateway.InvocationRecord
 import com.gggateway.desktop.proxy.ProxyMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -275,6 +279,23 @@ private fun OverviewTab(runtime: DesktopRuntime) {
                 Text("启动失败：$it", color = Color(0xFFFF8899), fontSize = 12.sp)
             }
             Spacer(Modifier.height(12.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Switch(
+                    checked = config.fusionMode,
+                    onCheckedChange = { checked -> scope.launch { runtime.updateConfig { it.copy(fusionMode = checked) } } },
+                    enabled = !busy,
+                )
+                Spacer(Modifier.width(8.dp))
+                Column {
+                    Text("融合模式", color = Color(0xFFEDEAF5), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        if (config.fusionMode) "已开启：不同渠道（pg- / ver- / rb- / ai-）的同名模型合并为 fusion-<模型>，每次请求由后台随机选一个可用渠道；原渠道模型继续可用。"
+                        else "关闭中：开启后把不同渠道的同名模型融合为 fusion-<模型>，请求到达时由后台随机挑选渠道调用（即时生效，无需重启服务）。",
+                        color = Color(0xFF948CB5), fontSize = 11.sp, lineHeight = 16.sp,
+                    )
+                }
+            }
+            Spacer(Modifier.height(12.dp))
             KeyValueRow("接口地址", baseUrl, mono = true)
             KeyValueRow("API Key", config.apiKey, mono = true)
             KeyValueRow("鉴权方式", "Authorization: Bearer ${config.apiKey.take(12)}…")
@@ -291,7 +312,7 @@ private fun OverviewTab(runtime: DesktopRuntime) {
                 KeyValueRow("ai- 免费 Key", "${prefs.geminiApiKeys.size} 个")
                 KeyValueRow("ver- Express", "${prefs.vertexKeys.size} 个")
                 KeyValueRow("rb- Robin", "${prefs.robinAccounts.size} 个")
-                KeyValueRow("pg- Playground", "桌面端暂未支持（需内嵌浏览器签名）")
+                KeyValueRow("pg- Playground", "${prefs.accounts.count { it.cookieSource == AccountCookieSource.JAR }} 个")
             }
             Spacer(Modifier.width(12.dp))
             Panel("网络代理", Modifier.weight(1f)) {
@@ -351,7 +372,7 @@ private fun ChannelsTab(runtime: DesktopRuntime) {
     var localMessage by remember { mutableStateOf<String?>(null) }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-        PageTitle("渠道密钥", "ai- 免费 API Key · ver- Vertex Express · rb- Robin OAuth · pg- 说明")
+        PageTitle("渠道密钥", "ai- 免费 API Key · ver- Vertex Express · rb- Robin OAuth · pg- Playground 内嵌登录")
         localMessage?.let {
             Text(it, color = if (it.contains("失败") || it.contains("请输入")) Color(0xFFFF8899) else Color(0xFF57D7C8), fontSize = 12.sp)
             Spacer(Modifier.height(8.dp))
@@ -472,12 +493,81 @@ private fun ChannelsTab(runtime: DesktopRuntime) {
         }
         Spacer(Modifier.height(12.dp))
 
-        Panel("Playground 账号（pg- 模型）") {
+        Panel("Playground 账号（pg- 模型，内嵌 Chromium 登录）") {
+            val pgBusy by runtime.playgroundBusy.collectAsState()
+            val pgMessage by runtime.playgroundMessage.collectAsState()
             Text(
-                "桌面版暂未支持 pg- 渠道：该渠道要求在内嵌浏览器中保持 Google AI Studio 登录态，并执行页面内的 WAA 签名脚本（Android 版由系统 WebView 完成）。\n" +
-                    "· 桌面端目前可使用 ai- / ver- / rb- 三个渠道；pg- 账号请继续使用 Android 版或等后续接入内嵌 Chromium。",
-                color = Color(0xFFBDB6D6), fontSize = 12.sp, lineHeight = 19.sp,
+                "点击下方按钮会打开内嵌 Chromium 窗口登录 Google AI Studio（首次使用会自动下载 Chromium 内核）。登录完成后点窗口里的「完成登录」，桌面端会保存 Google 登录 Cookie，并利用内嵌空壳页完成 WAA 签名。",
+                color = Color(0xFF948CB5), fontSize = 12.sp, lineHeight = 18.sp,
             )
+            Spacer(Modifier.height(10.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Button(
+                    onClick = {
+                        runtime.playgroundMessage.value = null
+                        runtime.playgroundBusy.value = true
+                        PlaygroundLoginWindow(runtime).open()
+                    },
+                    enabled = !pgBusy,
+                ) { Text(if (pgBusy) "登录窗口已打开…" else "打开内嵌浏览器登录 AI Studio") }
+                Spacer(Modifier.width(10.dp))
+                if (pgBusy) {
+                    Text("请在弹出的窗口中完成 Google 登录，然后点「完成登录」", color = Color(0xFF948CB5), fontSize = 12.sp)
+                }
+            }
+            (pgMessage ?: "").takeIf { it.isNotBlank() }?.let {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    it,
+                    color = if (it.contains("失败") || it.contains("未检测") || it.contains("无法")) Color(0xFFFF8899) else Color(0xFF57D7C8),
+                    fontSize = 12.sp,
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+            val pgAccounts = prefs.accounts.filter { it.cookieSource == AccountCookieSource.JAR }
+            if (pgAccounts.isEmpty()) {
+                Text("尚未保存 Playground 账号", color = Color(0xFF8E86AC), fontSize = 12.sp)
+            } else {
+                pgAccounts.forEach { account ->
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                        Column(Modifier.weight(1f)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(account.label, fontSize = 13.sp, color = Color(0xFFF0ECFA))
+                                Spacer(Modifier.width(8.dp))
+                                Tag(
+                                    if (account.signedIn && !account.loginRequired) "已登录" else "需重新登录",
+                                    if (account.signedIn && !account.loginRequired) Color(0xFF57D7C8) else Color(0xFFFF8899),
+                                )
+                                if (account.enabled) {
+                                    Spacer(Modifier.width(6.dp))
+                                    Tag("已启用", Color(0xFFFFC46B))
+                                }
+                            }
+                            Text(
+                                listOf(
+                                    account.email.ifBlank { "未读取到邮箱" },
+                                    "Cookie ${account.storedCookies.size} 条",
+                                    "成功 ${account.successes} · 失败 ${account.failures}",
+                                ).joinToString(" · "),
+                                fontSize = 11.sp, color = Color(0xFF948CB5),
+                            )
+                        }
+                        SoftButton("刷新", {
+                            scope.launch {
+                                runCatching { runtime.refreshPlaygroundAccount(account.id) }
+                                    .onFailure { runtime.playgroundMessage.value = "刷新失败：${it.message}" }
+                            }
+                        })
+                        SoftButton(if (account.enabled) "停用" else "启用", { scope.launch { runtime.setPlaygroundAccountEnabled(account.id, !account.enabled) } })
+                        SoftButton("重新登录", {
+                            runtime.playgroundMessage.value = null
+                            runtime.playgroundBusy.value = true
+                            PlaygroundLoginWindow(runtime).open()
+                        })
+                        SoftButton("删除", { scope.launch { runtime.removePlaygroundAccount(account.id) } }, danger = true)
+                    }
+                }
+            }
         }
     }
 }
@@ -538,6 +628,7 @@ private fun ModelsTab(runtime: DesktopRuntime) {
             } else {
                 val grouped = models.groupBy { id ->
                     when {
+                        id.startsWith("fusion-") -> "fusion- · 融合模式（跨渠道随机调用）"
                         id.startsWith("ai-") -> "ai- · Gemini API 免费 Key"
                         id.startsWith("ver-") -> "ver- · Vertex Express"
                         id.startsWith("rb-") -> "rb- · Robin"
@@ -858,8 +949,8 @@ private fun SettingsTab(runtime: DesktopRuntime) {
         Panel("关于桌面版") {
             Text(
                 "汇星桥 Desktop v0.1.0（与 Android v0.3.55 共用 gateway 引擎）\n" +
-                    "· 可用渠道：ai- 免费 Key、ver- Vertex Express、rb- Robin（浏览器 OAuth）。\n" +
-                    "· pg- Playground 暂不支持（需要内嵌 Chromium 完成 WAA 签名）。\n" +
+                    "· 可用渠道：ai- 免费 Key、ver- Vertex Express、rb- Robin（浏览器 OAuth）、pg- Playground（内嵌 Chromium 登录 + WAA 签名）。\n" +
+                    "· 融合模式（概览页开关）：把多渠道同名模型合并为 fusion-<模型>，每次请求由后台随机选渠道调用。\n" +
                     "· 代理：Clash 订阅 → sing-box；TUN 模式需管理员权限，未提权时可只用本地 mixed 端口。\n" +
                     "· 本软件为本地工具，所有凭据仅保存在本机；请遵守相关服务条款与当地法律法规。",
                 color = Color(0xFFBDB6D6), fontSize = 12.sp, lineHeight = 19.sp,
@@ -871,21 +962,117 @@ private fun SettingsTab(runtime: DesktopRuntime) {
 // ============================== 入口 ==============================
 
 fun main(args: Array<String>) {
+    // --home=<目录> 可覆盖数据目录（自检 / 实测 / 便携使用都无需改环境变量）
+    args.firstOrNull { it.startsWith("--home=") }?.substringAfter("--home=")?.trim()?.takeIf { it.isNotEmpty() }?.let {
+        System.setProperty("hxq.home", it)
+    }
     if (args.contains("--selftest")) {
         runSelfTest()
         return
     }
-    val runtime = DesktopRuntime()
-    application {
-        Window(
-            onCloseRequest = {
-                runtime.shutdown()
-                exitApplication()
-            },
-            title = "汇星桥 Desktop · 本地 Gemini 网关 + TUN 代理",
-            state = rememberWindowState(width = 1180.dp, height = 800.dp),
-        ) {
-            DesktopApp(runtime)
+    args.indexOf("--tun-e2e").takeIf { it >= 0 }?.let { index ->
+        val resultFile = args.getOrNull(index + 1)?.takeIf { it.isNotBlank() }?.let(::File)
+        runTunE2E(resultFile)
+        return
+    }
+    args.indexOf("--cef-selftest").takeIf { it >= 0 }?.let { index ->
+        val resultFile = args.getOrNull(index + 1)?.takeIf { it.isNotBlank() }?.let(::File)
+        runCefSelfTest(resultFile)
+        return
+    }
+    args.indexOf("--robin-selftest").takeIf { it >= 0 }?.let { index ->
+        val resultFile = args.getOrNull(index + 1)?.takeIf { it.isNotBlank() }?.let(::File)
+        runRobinSelfTest(resultFile)
+        return
+    }
+    args.indexOf("--desktop-selftest").takeIf { it >= 0 }?.let { index ->
+        val resultFile = args.getOrNull(index + 1)?.takeIf { it.isNotBlank() }?.let(::File)
+        runDesktopSelfTest(resultFile)
+        return
+    }
+    args.indexOf("--pg-selftest").takeIf { it >= 0 }?.let { index ->
+        val resultFile = args.getOrNull(index + 1)?.takeIf { it.isNotBlank() }?.let(::File)
+        runPlaygroundSelfTest(resultFile)
+        return
+    }
+    if (args.contains("--single-instance-probe")) {
+        val probe = SingleInstance.acquire { }
+        if (probe == null) {
+            println("SECOND=notified")
+            kotlin.system.exitProcess(0)
         }
+        probe.close()
+        println("SECOND=acquired")
+        kotlin.system.exitProcess(1)
+    }
+
+    // 单实例：已有实例时通知其显示窗口并退出
+    val showSignal = MutableStateFlow(0L)
+    val instance = SingleInstance.acquire {
+        showSignal.value = showSignal.value + 1
+    }
+    if (instance == null) {
+        println("汇星桥 Desktop 已在运行，已唤起现有窗口")
+        return
+    }
+    val runtime = DesktopRuntime()
+    try {
+        application {
+            val windowState = rememberWindowState(width = 1180.dp, height = 800.dp, position = WindowPosition(Alignment.Center))
+            var windowVisible by remember { mutableStateOf(true) }
+            var trayInstalled by remember { mutableStateOf(false) }
+            val uiScope = rememberCoroutineScope()
+            val exitApp = {
+                trayInstalled = false
+                windowVisible = false
+                runCatching { runtime.shutdown() }
+                exitApplication()
+            }
+            DisposableEffect(Unit) {
+                val tray = DesktopTray(
+                    runtime = runtime,
+                    onShow = { uiScope.launch { windowVisible = true; windowState.isMinimized = false } },
+                    onExit = { uiScope.launch { exitApp() } },
+                )
+                trayInstalled = tray.install()
+                println("汇星桥 Desktop 已启动（托盘=" + (if (trayInstalled) "已安装" else "不可用") + "，数据目录=" + DesktopPaths.root.absolutePath + "）")
+                val job = uiScope.launch {
+                    showSignal.collect { value ->
+                        if (value > 0L) {
+                            windowVisible = true
+                            windowState.isMinimized = false
+                        }
+                    }
+                }
+                onDispose {
+                    job.cancel()
+                    tray.dispose()
+                }
+            }
+            Window(
+                onCloseRequest = {
+                    if (trayInstalled) {
+                        windowVisible = false
+                    } else {
+                        exitApp()
+                    }
+                },
+                visible = windowVisible,
+                title = "汇星桥 Desktop · 本地 Gemini 网关 + TUN 代理",
+                state = windowState,
+            ) {
+                LaunchedEffect(windowVisible) {
+                    if (windowVisible) {
+                        runCatching {
+                            window.toFront()
+                            window.requestFocus()
+                        }
+                    }
+                }
+                DesktopApp(runtime)
+            }
+        }
+    } finally {
+        instance.close()
     }
 }

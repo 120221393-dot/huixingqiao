@@ -79,6 +79,32 @@ class VertexChannelTest {
         assertNotNull(catalog.resolve("pg-gemini-4-neon"))
     }
 
+    @Test fun fusionModeListsFusionModelsAcrossChannelsAndDisablesCleanly() = runBlocking {
+        val accounts = listOf(
+            Account(
+                label = "pg-fusion",
+                signedIn = true,
+                models = listOf(CatalogModel(name = "gemini-4-argon"), CatalogModel(name = "gemini-3.8-flash")),
+            ),
+        )
+        val keys = listOf(VertexKey(key = "AQ.fixture-key-0001", label = "密钥一"))
+        withGateway(keys, vertexServer(), accounts = accounts, fusion = true) { service ->
+            val response = service.request("/v1/models")
+            assertEquals(200, response.statusCode())
+            val ids = parseJson(response.body())["data"].items.mapNotNull { it["id"].text }
+            assertContains(ids, "fusion-gemini-4-argon")
+            assertContains(ids, "fusion-gemini-3.8-flash")
+            assertContains(ids, "pg-gemini-3.8-flash")
+            assertContains(ids, "ver-gemini-3.8-flash")
+            val fused = parseJson(response.body())["data"].items.single { it["id"].text == "fusion-gemini-3.8-flash" }
+            assertEquals("fusion", fused["owned_by"].text)
+        }
+        withGateway(keys, vertexServer(), accounts = accounts, fusion = false) { service ->
+            val ids = parseJson(service.request("/v1/models").body())["data"].items.mapNotNull { it["id"].text }
+            assertTrue(ids.none { it.startsWith("fusion-") })
+        }
+    }
+
     @Test fun parseVertexResponseKeepsThoughtTextFinishAndUsage() {
         val chunk = assertNotNull(parseVertexResponse(parseJson("""
             {"candidates":[{"content":{"role":"model","parts":[
@@ -444,12 +470,18 @@ class VertexChannelTest {
         }
     }
 
-    private suspend fun withGateway(keys: List<VertexKey>, upstream: VertexServer, test: suspend (GatewayService) -> Unit) {
+    private suspend fun withGateway(
+        keys: List<VertexKey>,
+        upstream: VertexServer,
+        accounts: List<Account> = emptyList(),
+        fusion: Boolean = false,
+        test: suspend (GatewayService) -> Unit,
+    ) {
         val root = Files.createTempDirectory("vertex-channel-test").toFile()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val port = ServerSocket(0).use { it.localPort }
-        val config = GatewayConfig(port = port, ipv6Loopback = false, saveCaptures = false)
-        val state = GatewayState(GatewayPreferences(config = config, vertexKeys = keys)) {}
+        val config = GatewayConfig(port = port, ipv6Loopback = false, saveCaptures = false, fusionMode = fusion)
+        val state = GatewayState(GatewayPreferences(config = config, accounts = accounts, vertexKeys = keys)) {}
         val logs = RuntimeLogStore(root.resolve("logs"), { state.snapshot.config }, scope)
         val captures = RawTrafficStore(root.resolve("captures")) { state.snapshot.config }
         val invocations = InvocationStore(root.resolve("invocations")) { state.snapshot.config }

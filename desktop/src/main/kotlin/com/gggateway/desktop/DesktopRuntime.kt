@@ -1,9 +1,15 @@
 package com.gggateway.desktop
 
+import com.gggateway.gateway.Account
+import com.gggateway.gateway.AccountCookieJar
+import com.gggateway.gateway.AccountCookieSource
+import com.gggateway.gateway.AccountTier
+import com.gggateway.gateway.CookieSeed
 import com.gggateway.gateway.GatewayFailure
 import com.gggateway.gateway.InvocationStore
 import com.gggateway.gateway.LocalGateway
 import com.gggateway.gateway.ModelQuotaStore
+import com.gggateway.gateway.Playground
 import com.gggateway.gateway.PlaygroundClient
 import com.gggateway.gateway.RawTrafficStore
 import com.gggateway.gateway.RobinAuthSession
@@ -11,6 +17,7 @@ import com.gggateway.gateway.RobinClient
 import com.gggateway.gateway.RobinIdentity
 import com.gggateway.gateway.RobinOAuth
 import com.gggateway.gateway.RuntimeLogStore
+import com.gggateway.gateway.SessionMaterial
 import com.gggateway.gateway.VertexClient
 import com.gggateway.gateway.GeminiApiClient
 import com.gggateway.gateway.GeminiApiKey
@@ -20,6 +27,8 @@ import com.gggateway.gateway.VertexKey
 import com.gggateway.gateway.VertexKeyLabels
 import com.gggateway.gateway.GeminiApiKeyLabels
 import com.gggateway.gateway.StreamPower
+import com.gggateway.gateway.WaaCookieBridge
+import com.gggateway.gateway.WaaNetworkClient
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -76,7 +85,8 @@ internal class DesktopRuntime(private val paths: DesktopPaths = DesktopPaths) {
     val captures = RawTrafficStore(paths.capturesDir, config)
     val quotas = ModelQuotaStore(paths.quotaFile)
 
-    val signer = DesktopAccountSigner()
+    val chromium = DesktopChromium(File(paths.root, "chromium"))
+    val signer = DesktopAccountSigner(state, logs, chromium, paths)
     val playground = PlaygroundClient(state, signer, logs, captures)
     val vertex = VertexClient(state, logs)
     val robin = RobinClient(state, logs)
@@ -307,8 +317,107 @@ internal class DesktopRuntime(private val paths: DesktopPaths = DesktopPaths) {
         }
     }
 
+    // ---------------- Playground（pg-）账号：内嵌 Chromium 登录 ----------------
+
+    val playgroundMessage = MutableStateFlow<String?>(null)
+    val playgroundBusy = MutableStateFlow(false)
+
+    /** 内嵌浏览器完成 Google 登录后，导出 Cookie 并创建/更新 AI Studio 账号。 */
+    suspend fun savePlaygroundLogin(cookies: List<CookieSeed>, labelHint: String = ""): Account {
+        require(cookies.isNotEmpty()) { "未读取到浏览器 Cookie，请先在页面完成 Google 登录。" }
+        var cookieState = cookies
+        val bridge = object : WaaCookieBridge {
+            override suspend fun cookiesFor(url: String): String = AccountCookieJar.header(cookieState, url)
+
+            override suspend fun acceptSetCookies(url: String, headers: List<String>) {
+                cookieState = AccountCookieJar.accept(cookieState, url, headers)
+            }
+        }
+        val userAgent = chromium.chromiumUserAgent()
+        val probe = SessionMaterial(
+            upstreamCookies = AccountCookieJar.header(cookieState, "${Playground.RPC}/GenerateContent"),
+            studioCookies = AccountCookieJar.header(cookieState, Playground.ORIGIN),
+            authUser = 0,
+            userAgent = userAgent,
+            apiKey = "",
+        )
+        if (!probe.hasLogin) {
+            error("未检测到 Google 登录态：请确认已在页面登录 AI Studio（看到账号头像/对话输入页）后再点「完成登录」。")
+        }
+        val pageMeta = runCatching { WaaNetworkClient().fetchPageMetadata(0, userAgent, bridge) }.getOrNull()
+        val email = pageMeta?.email.orEmpty()
+        val authUser = pageMeta?.authUser ?: 0
+        val existing = if (email.isNotBlank()) {
+            state.snapshot.accounts.firstOrNull { it.cookieSource == AccountCookieSource.JAR && it.email.equals(email, ignoreCase = true) }
+        } else null
+        val account: Account
+        if (existing != null) {
+            val label = labelHint.trim().ifEmpty { existing.label }
+            state.updateAccount(existing.id, null) { current ->
+                current.copy(
+                    label = label,
+                    cookieSource = AccountCookieSource.JAR,
+                    storedCookies = cookieState,
+                    email = email.ifBlank { current.email },
+                    authUser = authUser,
+                    signedIn = true,
+                    loginRequired = false,
+                    verification = null,
+                    enabled = true,
+                    tier = AccountTier.UNKNOWN,
+                    cooldowns = emptyMap(),
+                    revision = java.util.UUID.randomUUID().toString(),
+                )
+            }
+            account = state.account(existing.id) ?: existing
+        } else {
+            val id = java.util.UUID.randomUUID().toString()
+            val label = labelHint.trim().ifEmpty {
+                "AI Studio ${state.snapshot.accounts.count { it.cookieSource == AccountCookieSource.JAR } + 1}"
+            }
+            account = Account(
+                id = id,
+                label = label,
+                profileId = id,
+                enabled = true,
+                signedIn = true,
+                email = email,
+                authUser = authUser,
+                cookieSource = AccountCookieSource.JAR,
+                storedCookies = cookieState,
+            )
+            state.update { it.copy(accounts = it.accounts + account) }
+        }
+        signer.forget(account.id)
+        val message = "已保存 Playground 账号：${account.label}" + if (email.isNotBlank()) "（$email）" else ""
+        playgroundMessage.value = message
+        logs.log("Playground", message)
+        return account
+    }
+
+    suspend fun removePlaygroundAccount(id: String) {
+        val target = state.snapshot.accounts.firstOrNull { it.id == id }
+        state.update { current -> current.copy(accounts = current.accounts.filterNot { it.id == id }) }
+        signer.forget(id)
+        playgroundMessage.value = "已删除 Playground 账号${target?.let { "：${it.label}" } ?: ""}"
+    }
+
+    suspend fun setPlaygroundAccountEnabled(id: String, enabled: Boolean) {
+        state.updateAccount(id, null) { it.copy(enabled = enabled) }
+    }
+
+    suspend fun refreshPlaygroundAccount(id: String): String {
+        playground.refresh(id)
+        val latest = state.account(id)
+        val message = "已刷新 Playground 账号：${latest?.label ?: id}"
+        playgroundMessage.value = message
+        return message
+    }
+
     fun shutdown() {
         cancelRobinAuth()
+        runCatching { signer.shutdown() }
+        runCatching { chromium.dispose() }
         runCatching { proxy.shutdown() }
         runCatching {
             kotlinx.coroutines.runBlocking(NonCancellable) { runCatching { gateway.stop() } }

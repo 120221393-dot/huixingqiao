@@ -449,7 +449,7 @@ private fun BridgeApp(runtime: BridgeRuntime, nav: BridgeNavigation) {
                         },
                         actions = {
                             when (val page = nav.page) {
-                                Page.Models -> CatalogToolbar(catalogAccounts, phase, extraModels)
+                                Page.Models -> CatalogToolbar(catalogAccounts, phase, extraModels, fusion = settings.config.fusionMode)
                                 Page.Key -> KeyEditorToolbar(runtime, nav, settings.config)
                                 Page.CloudflareTunnel -> CloudflareTunnelToolbar(runtime, nav)
                                 is Page.Invocation -> IconButton(onClick = {
@@ -492,8 +492,8 @@ private fun BridgeApp(runtime: BridgeRuntime, nav: BridgeNavigation) {
             ) { padding ->
                 Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
                     when (val page = nav.page) {
-                        Page.Models -> ModelDirectory(runtime, nav, catalogAccounts, phase, toggle, extraModels)
-                        is Page.Model -> ModelDetail(catalogAccounts, page.id, extraModels)
+                        Page.Models -> ModelDirectory(runtime, nav, catalogAccounts, phase, toggle, extraModels, fusion = settings.config.fusionMode)
+                        is Page.Model -> ModelDetail(catalogAccounts, page.id, extraModels, fusion = settings.config.fusionMode)
                         Page.Add -> AddAccountScreen(runtime, nav, settings.accounts.size)
                         is Page.Login -> LoginScreen(runtime, nav, page)
                         is Page.Import -> CookieScreen(runtime, nav, page)

@@ -25,6 +25,8 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.json:json:20250517")
     implementation("org.yaml:snakeyaml:2.2")
+    // 内嵌 Chromium（Playground 渠道登录与 WAA 签名）；原生包首次运行时从 Maven Central 下载到数据目录
+    implementation("me.friwi:jcefmaven:135.0.20")
 
     testImplementation(kotlin("test"))
 }
@@ -39,6 +41,9 @@ compose.desktop {
         jvmArgs += listOf("-Dfile.encoding=UTF-8")
         nativeDistributions {
             targetFormats(TargetFormat.Msi, TargetFormat.Exe)
+            // Robin OAuth 本机回环回调使用 com.sun.net.httpserver.HttpServer（jdk.httpserver）；
+            // TLS 的 ECDHE 套件需要 jdk.crypto.ec，避免精简运行时缺少模块。
+            modules("jdk.httpserver", "jdk.crypto.ec")
             packageName = "HuixingqiaoDesktop"
             packageVersion = "0.1.0"
             description = "汇星桥桌面版 · 本地 Gemini 网关 + TUN 网络代理"
@@ -59,5 +64,21 @@ tasks.named<ProcessResources>("processResources") {
     from(rootProject.file("../shared/assets/AppIcon.png")) {
         into("assets")
         rename { "app-icon.png" }
+    }
+    from(rootProject.file("../shared/config/playground-site-key.txt")) {
+        into("assets")
+        rename { "playground-site-key.txt" }
+    }
+}
+
+// 输出运行时 classpath 文件，供验证脚本直接用 java -cp 快速运行自检 / 实测，避免每次都走 Gradle
+tasks.register("writeRuntimeClasspath") {
+    dependsOn(tasks.named("classes"))
+    val outFile = layout.buildDirectory.file("runtime-classpath.txt")
+    val classpath = sourceSets["main"].runtimeClasspath
+    inputs.files(classpath)
+    outputs.file(outFile)
+    doLast {
+        outFile.get().asFile.writeText(classpath.joinToString(System.getProperty("path.separator")) { it.absolutePath })
     }
 }

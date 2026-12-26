@@ -107,13 +107,16 @@ enum class ModelFamily(val label: String) {
 data class Catalog(
     val entries: List<CatalogEntry>,
     val usesDefaults: Boolean,
-    /** Vertex Express models (`ver-` prefix) served by the same gateway alongside the account pool. */
+    /** Vertex Express / Robin / Gemini API models (`ver-` / `rb-` / `ai-` prefixes) served by the same gateway. */
     val vertexModels: List<CatalogModel> = emptyList(),
+    /** Virtual `fusion-` models (only populated when fusion mode is enabled). */
+    val fusionEntries: List<FusionEntry> = emptyList(),
 ) {
     val models: List<CatalogModel> get() = entries.filter { it.requiresTier == null }.map { it.model }
 
-    /** Every model-id exposed by /v1/models and /v1beta/models: account pool first, then Vertex Express. */
-    val allModels: List<CatalogModel> get() = models + vertexModels
+    /** Every model-id exposed by /v1/models and /v1beta/models: account pool, extra channels, then fused models. */
+    val allModels: List<CatalogModel>
+        get() = models + vertexModels + fusionEntries.map { it.model }
 
     // Only direct requests use this fallback. The public listing stays tied to discovery.
     internal fun requestEntry(name: String): CatalogEntry? =
@@ -134,6 +137,16 @@ data class Catalog(
 
     fun resolve(raw: String): ModelSpec? {
         val requested = raw.trim().removePrefix("models/")
+        if (FusionModels.isFusionName(requested)) {
+            var fusedName = requested.removePrefix(FusionModels.PREFIX)
+            val suffix = thinkingSuffixes.firstOrNull { fusedName.endsWith(it) }
+            val thinking = suffix?.removePrefix("-")?.uppercase()
+            if (suffix != null) fusedName = fusedName.removeSuffix(suffix)
+            if (isExcludedAlias(fusedName)) return null
+            val fused = fusionEntries.firstOrNull { it.model.name == fusedName } ?: return null
+            if (thinking != null && !fused.model.supportsThinkingVariant(thinking)) return null
+            return ModelSpec(requested, fused.model, thinking)
+        }
         var name = requested.removePrefix("pg-")
         val suffix = thinkingSuffixes.firstOrNull { name.endsWith(it) }
         val thinking = suffix?.removePrefix("-")?.uppercase()
@@ -290,7 +303,7 @@ data class Catalog(
             }.distinctBy { it.name }
         }
 
-        fun merge(accounts: List<Account>, vertexModels: List<CatalogModel> = emptyList()): Catalog {
+        fun merge(accounts: List<Account>, vertexModels: List<CatalogModel> = emptyList(), fusion: Boolean = false): Catalog {
             val loggedIn = accounts.filter { it.enabled && it.signedIn && !it.loginRequired }
             val defaults = loggedIn.none { account ->
                 account.models.orEmpty().any { it.name.matches(validId) && !isExcludedAlias(it.name) }
@@ -321,8 +334,17 @@ data class Catalog(
                 }
             }
             // 未登录账号时仍保留内置目录的等级标记，避免免费账号误以为 Neon/Carbon 可用。
-            if (defaults && loggedIn.isEmpty()) return Catalog(builtIn.map { CatalogEntry(it, emptySet()) }, true, vertexModels)
-            return Catalog(entries.values.sortedBy { it.model.name }, defaults, vertexModels)
+            if (defaults && loggedIn.isEmpty()) {
+                // 没有已登录的 Playground 账号时，内置目录仅作为预览，不参与融合模型。
+                val fusionEntries = if (fusion) FusionModels.build(emptyList(), vertexModels) else emptyList()
+                return Catalog(builtIn.map { CatalogEntry(it, emptySet()) }, true, vertexModels, fusionEntries)
+            }
+            val sorted = entries.values.sortedBy { it.model.name }
+            val fusionEntries = if (fusion) {
+                val pgAvailable = sorted.filter { it.requiresTier == null && it.accountIds.isNotEmpty() }.map { it.model }
+                FusionModels.build(pgAvailable, vertexModels)
+            } else emptyList()
+            return Catalog(sorted, defaults, vertexModels, fusionEntries)
         }
 
         private val builtIn = listOf("gemini-3-flash-preview", "gemini-3.1-flash-lite", "gemini-3.1-pro-preview",
@@ -363,6 +385,7 @@ data class Catalog(
                     VertexModels.PREFIX -> "google-vertex-express"
                     GeminiApiModels.PREFIX -> "google-aistudio-free"
                     RobinModels.PREFIX -> "google-robin"
+                    FusionModels.PREFIX -> "fusion"
                     else -> "google-aistudio-playground"
                 }),
                 "minimum_tier" to value(model.minimumTierName),

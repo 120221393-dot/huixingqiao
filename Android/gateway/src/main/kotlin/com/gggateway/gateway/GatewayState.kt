@@ -151,6 +151,8 @@ data class GatewayConfig(
     val ipv6Loopback: Boolean = true,
     val allowLan: Boolean = false,
     val compatibleRoutes: Boolean = true,
+    /** 融合模式：把不同渠道的相同模型合并为 `fusion-` 虚拟模型，后台随机选择渠道调用。 */
+    val fusionMode: Boolean = false,
     val sseKeepalive: Boolean = true,
     val tunnelPreHeaderKeepalive: Boolean = true,
     val keepAwake: Boolean = true,
