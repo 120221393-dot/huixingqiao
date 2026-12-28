@@ -1004,12 +1004,13 @@ private fun tierRequirement(tier: AccountTier, requiresPaidPlan: Boolean = false
 }
 
 @Composable
-internal fun CatalogToolbar(accounts: List<Account>, phase: GatewayPhase, extraModels: List<CatalogModel> = emptyList(), fusion: Boolean = false) {
+internal fun CatalogToolbar(accounts: List<Account>, phase: GatewayPhase, extraModels: List<CatalogModel> = emptyList(), fusion: Boolean = false, bareFusion: Boolean = false) {
     val context = LocalContext.current
     val toast = LocalToast.current
-    val entries = remember(accounts, extraModels, fusion) {
-        val catalog = Catalog.merge(accounts, extraModels, fusion)
-        catalog.entries.map { it.model.id } + extraModels.map { it.id } + catalog.fusionEntries.map { it.model.id }
+    val entries = remember(accounts, extraModels, fusion, bareFusion) {
+        val catalog = Catalog.merge(accounts, extraModels, fusion, bareFusion)
+        if (catalog.bareFusion && catalog.bareEntries.isNotEmpty()) catalog.bareEntries.map { it.model.id }
+        else catalog.entries.map { it.model.id } + extraModels.map { it.id } + catalog.fusionEntries.map { it.model.id }
     }
     if (phase == GatewayPhase.RUNNING && entries.isNotEmpty()) IconButton(onClick = {
         copyText(context, "模型 ID", entries.joinToString("\n"))
@@ -1019,7 +1020,7 @@ internal fun CatalogToolbar(accounts: List<Account>, phase: GatewayPhase, extraM
 
 @Composable
 internal fun ModelDirectory(runtime: BridgeRuntime, nav: BridgeNavigation, accounts: List<Account>, phase: GatewayPhase, toggle: () -> Unit,
-    extraModels: List<CatalogModel> = emptyList(), fusion: Boolean = false) {
+    extraModels: List<CatalogModel> = emptyList(), fusion: Boolean = false, bareFusion: Boolean = false) {
     if (phase != GatewayPhase.RUNNING) {
         val needsRecovery by runtime.settingsRecoveryRequired.collectAsStateWithLifecycle()
         val webViewIssue by runtime.webViewSupportIssue.collectAsStateWithLifecycle()
@@ -1051,10 +1052,15 @@ internal fun ModelDirectory(runtime: BridgeRuntime, nav: BridgeNavigation, accou
         }
         return
     }
-    val catalog = remember(accounts, extraModels, fusion) { Catalog.merge(accounts, extraModels, fusion) }
+    val catalog = remember(accounts, extraModels, fusion, bareFusion) { Catalog.merge(accounts, extraModels, fusion, bareFusion) }
     val entries = remember(catalog) {
-        catalog.entries + catalog.vertexModels.map { CatalogEntry(it, emptySet()) } +
-            catalog.fusionEntries.map { CatalogEntry(it.model, emptySet()) }
+        if (catalog.bareFusion && catalog.bareEntries.isNotEmpty()) {
+            // 同模型渠道融合：每个模型只列一次，名称不带渠道前缀（与客户端 /v1/models 一致）。
+            catalog.bareEntries.map { CatalogEntry(it.model, emptySet()) }
+        } else {
+            catalog.entries + catalog.vertexModels.map { CatalogEntry(it, emptySet()) } +
+                catalog.fusionEntries.map { CatalogEntry(it.model, emptySet()) }
+        }
     }
     var query by rememberSaveable { mutableStateOf("") }
     var poolExpanded by rememberSaveable { mutableStateOf(true) }
@@ -1062,6 +1068,7 @@ internal fun ModelDirectory(runtime: BridgeRuntime, nav: BridgeNavigation, accou
     var robinExpanded by rememberSaveable { mutableStateOf(true) }
     var geminiExpanded by rememberSaveable { mutableStateOf(true) }
     var fusionExpanded by rememberSaveable { mutableStateOf(true) }
+    var bareExpanded by rememberSaveable { mutableStateOf(true) }
     val toast = LocalToast.current
     val context = LocalContext.current
     val focus = LocalFocusManager.current
@@ -1090,13 +1097,14 @@ internal fun ModelDirectory(runtime: BridgeRuntime, nav: BridgeNavigation, accou
                 }
             }
             if (filtered.isEmpty()) item { EmptyContent(if (entries.isEmpty()) "暂无可用模型" else "没有匹配的模型") }
-            val channels = listOf(CatalogChannel.FUSION, CatalogChannel.PLAYGROUND, CatalogChannel.VERTEX, CatalogChannel.ROBIN, CatalogChannel.GEMINI_API)
+            val channels = listOf(CatalogChannel.BARE, CatalogChannel.FUSION, CatalogChannel.PLAYGROUND, CatalogChannel.VERTEX, CatalogChannel.ROBIN, CatalogChannel.GEMINI_API)
             channels.forEach { groupChannel ->
                 val group = filtered.filter { catalogChannelOf(it.model.prefix) == groupChannel }
                 if (group.isEmpty()) return@forEach
                 item(key = "channel-${groupChannel.name}") {
                     val colors = MaterialTheme.colorScheme
                     val expanded = when (groupChannel) {
+                        CatalogChannel.BARE -> bareExpanded
                         CatalogChannel.FUSION -> fusionExpanded
                         CatalogChannel.PLAYGROUND -> poolExpanded
                         CatalogChannel.VERTEX -> vertexExpanded
@@ -1105,6 +1113,7 @@ internal fun ModelDirectory(runtime: BridgeRuntime, nav: BridgeNavigation, accou
                     }
                     val toggle = {
                         when (groupChannel) {
+                            CatalogChannel.BARE -> bareExpanded = !bareExpanded
                             CatalogChannel.FUSION -> fusionExpanded = !fusionExpanded
                             CatalogChannel.PLAYGROUND -> poolExpanded = !poolExpanded
                             CatalogChannel.VERTEX -> vertexExpanded = !vertexExpanded
@@ -1113,6 +1122,7 @@ internal fun ModelDirectory(runtime: BridgeRuntime, nav: BridgeNavigation, accou
                         }
                     }
                     val icon = when (groupChannel) {
+                        CatalogChannel.BARE -> BridgeIcons.Bolt
                         CatalogChannel.FUSION -> BridgeIcons.Bolt
                         CatalogChannel.PLAYGROUND -> Icons.Outlined.Person
                         CatalogChannel.VERTEX -> BridgeIcons.Vertex
@@ -1120,6 +1130,7 @@ internal fun ModelDirectory(runtime: BridgeRuntime, nav: BridgeNavigation, accou
                         CatalogChannel.GEMINI_API -> BridgeIcons.Key
                     }
                     val tint = when (groupChannel) {
+                        CatalogChannel.BARE -> colors.primary
                         CatalogChannel.FUSION -> colors.primary
                         CatalogChannel.PLAYGROUND -> colors.primary
                         CatalogChannel.VERTEX -> colors.tertiary
@@ -1127,6 +1138,7 @@ internal fun ModelDirectory(runtime: BridgeRuntime, nav: BridgeNavigation, accou
                         CatalogChannel.GEMINI_API -> colors.tertiary
                     }
                     val note = when (groupChannel) {
+                        CatalogChannel.BARE -> "无前缀 · 跨渠道随机调用"
                         CatalogChannel.FUSION -> "跨渠道随机调用"
                         CatalogChannel.PLAYGROUND -> "Google 账号池"
                         CatalogChannel.VERTEX -> "Express Mode"
@@ -1163,6 +1175,7 @@ internal fun ModelDirectory(runtime: BridgeRuntime, nav: BridgeNavigation, accou
 }
 
 private enum class CatalogChannel(val label: String, val badge: String) {
+    BARE("同模型渠道融合", "无前缀"),
     FUSION("融合模式", "fusion-"),
     PLAYGROUND("Playground", "pg-"),
     VERTEX("Vertex", "ver-"),
@@ -1171,6 +1184,7 @@ private enum class CatalogChannel(val label: String, val badge: String) {
 }
 
 private fun catalogChannelOf(prefix: String): CatalogChannel = when (prefix) {
+    "" -> CatalogChannel.BARE
     FusionModels.PREFIX -> CatalogChannel.FUSION
     VertexModels.PREFIX -> CatalogChannel.VERTEX
     RobinModels.PREFIX -> CatalogChannel.ROBIN
@@ -1237,23 +1251,25 @@ private fun ModelTitle(name: String, tier: AccountTier?, requiresPaidPlan: Boole
 }
 
 @Composable
-internal fun ModelDetail(accounts: List<Account>, id: String, extraModels: List<CatalogModel> = emptyList(), fusion: Boolean = false) {
+internal fun ModelDetail(accounts: List<Account>, id: String, extraModels: List<CatalogModel> = emptyList(), fusion: Boolean = false, bareFusion: Boolean = false) {
     val context = LocalContext.current
     val toast = LocalToast.current
-    val catalog = remember(accounts, extraModels, fusion) { Catalog.merge(accounts, extraModels, fusion) }
+    val catalog = remember(accounts, extraModels, fusion, bareFusion) { Catalog.merge(accounts, extraModels, fusion, bareFusion) }
     val entry = remember(catalog, id) {
         catalog.entries.firstOrNull { it.model.id == id }
             ?: catalog.vertexModels.firstOrNull { it.id == id }?.let { CatalogEntry(it, emptySet()) }
             ?: catalog.fusionEntries.firstOrNull { it.model.id == id }?.let { CatalogEntry(it.model, emptySet()) }
+            ?: catalog.bareEntries.firstOrNull { it.model.id == id }?.let { CatalogEntry(it.model, emptySet()) }
             ?: if (VertexModels.isVertexName(id)) VertexModels.resolve(id)?.model?.let { CatalogEntry(it, emptySet()) } else null
     }
     if (entry == null) { EmptyContent("模型已不可用"); return }
     val fusionEntry = remember(catalog, id) { catalog.fusionEntries.firstOrNull { it.model.id == id } }
+    val bareEntry = remember(catalog, id) { catalog.bareEntries.firstOrNull { it.model.id == id } }
     val model = entry.model
     val vertex = model.prefix == VertexModels.PREFIX
     val robin = model.prefix == RobinModels.PREFIX
     val geminiApi = model.prefix == GeminiApiModels.PREFIX
-    val fused = model.prefix == FusionModels.PREFIX
+    val fused = model.prefix == FusionModels.PREFIX || bareEntry != null
     LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
             GatewayCard {
@@ -1295,13 +1311,15 @@ internal fun ModelDetail(accounts: List<Account>, id: String, extraModels: List<
                     DetailValue("额度说明", "免费层每日次数按项目计，同一项目多把 Key 共享额度")
                 }
                 if (fused) {
-                    DetailValue("渠道", "融合模式（fusion- 虚拟模型）")
-                    val fusedChannels = fusionEntry?.channels?.takeIf { it.isNotEmpty() }
+                    val fusedEntry = fusionEntry ?: bareEntry
+                    val bare = bareEntry != null
+                    DetailValue("渠道", if (bare) "同模型渠道融合（无前缀虚拟模型）" else "融合模式（fusion- 虚拟模型）")
+                    val fusedChannels = fusedEntry?.channels?.takeIf { it.isNotEmpty() }
                     if (fusedChannels != null) {
                         DetailValue("融合渠道", fusedChannels.joinToString(" / ") { "${it.prefix} ${it.label}" })
                     }
                     DetailValue("调度方式", "每次请求到达时在可用渠道中后台随机挑选一个调用；同一请求不会中途切换渠道")
-                    DetailValue("开关", "设置 → 服务与接入 → 融合模式；关闭后 fusion- 模型不可用，原渠道模型 ID 不受影响")
+                    DetailValue("开关", if (bare) "设置 → 服务与接入 → 同模型渠道融合（无前缀）；关闭后恢复带前缀的模型列表" else "设置 → 服务与接入 → 融合模式；关闭后 fusion- 模型不可用，原渠道模型 ID 不受影响")
                 }
                 if (entry.accountIds.isNotEmpty()) {
                     val usable = accounts.filter { it.id in entry.accountIds && it.available && it.cooldown(model.name) == null }

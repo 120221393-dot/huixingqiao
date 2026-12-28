@@ -282,11 +282,15 @@ class LocalGateway(
             // All channels are listed by the same /v1/models and /v1beta/models endpoints.
             val extraModels = vertex?.models().orEmpty() + robin?.models().orEmpty() + geminiApi?.models().orEmpty()
             val baseCatalog = upstream.catalog().let { if (extraModels.isEmpty()) it else it.copy(vertexModels = extraModels) }
-            val catalog = if (config.fusionMode) {
+            val catalog = if (config.fusionMode || config.bareFusionMode) {
                 val pgAvailable = baseCatalog.entries
                     .filter { it.requiresTier == null && it.accountIds.isNotEmpty() }
                     .map { it.model }
-                baseCatalog.copy(fusionEntries = FusionModels.build(pgAvailable, extraModels))
+                baseCatalog.copy(
+                    fusionEntries = if (config.fusionMode) FusionModels.build(pgAvailable, extraModels) else baseCatalog.fusionEntries,
+                    bareEntries = if (config.bareFusionMode) FusionModels.build(pgAvailable, extraModels, bare = true) else baseCatalog.bareEntries,
+                    bareFusion = config.bareFusionMode,
+                )
             } else baseCatalog
             if (method == HttpMethod.Get && path.trimEnd('/') in setOf("/v1/models", "/v1beta/models")) {
                 val payload = try { catalog.list(protocol, query) } catch (error: IllegalArgumentException) { throw GatewayFailure(400, error.message.orEmpty()) }
@@ -352,12 +356,19 @@ class LocalGateway(
     private fun isGeminiApiModel(spec: ModelSpec): Boolean = spec.model.prefix == GeminiApiModels.PREFIX
 
     /** 融合模式：为 `fusion-<model>` 随机挑选一个可用渠道，并换成该渠道的真实模型规格。 */
-    private fun fusionSpec(catalog: Catalog, spec: ModelSpec): ModelSpec {
-        val entry = catalog.fusionEntries.firstOrNull { it.model.name == spec.model.name }
-            ?: throw GatewayFailure(404, "Unknown fusion model: ${diagnosticField(spec.requestId, 256)}")
+    private fun fusionSpec(catalog: Catalog, spec: ModelSpec): ModelSpec =
+        pickFusedSpec(catalog.fusionEntries, catalog, spec, FusionModels.displayId(spec.model.name), "Unknown fusion model")
+
+    /** 同模型渠道融合：为无前缀模型名随机挑选一个可用渠道，并换成该渠道的真实模型规格。 */
+    private fun bareSpec(catalog: Catalog, spec: ModelSpec): ModelSpec =
+        pickFusedSpec(catalog.bareEntries, catalog, spec, spec.model.name, "未知的融合模型")
+
+    private fun pickFusedSpec(entries: List<FusionEntry>, catalog: Catalog, spec: ModelSpec, label: String, unknown: String): ModelSpec {
+        val entry = entries.firstOrNull { it.model.name == spec.model.name }
+            ?: throw GatewayFailure(404, "$unknown: ${diagnosticField(spec.requestId, 256)}")
         val channel = entry.pick(spec.thinking) ?: throw GatewayFailure(
             400,
-            "融合模型 ${FusionModels.displayId(spec.model.name)} 没有" +
+            "融合模型 $label 没有" +
                 (if (spec.thinking != null) "支持思考等级 ${spec.thinking} " else "可用的") + "渠道",
         )
         val base = entry.model.name
@@ -420,7 +431,12 @@ class LocalGateway(
                 val safeName = diagnosticField(name, 256)
                 trace.update { it.copy(model = safeName, delivery = delivery.label) }
                 val spec = resolveModel(name, catalog).let { resolved ->
-                    if (resolved.model.prefix == FusionModels.PREFIX) fusionSpec(catalog, resolved) else resolved
+                    when {
+                        resolved.model.prefix == FusionModels.PREFIX -> fusionSpec(catalog, resolved)
+                        resolved.model.prefix.isEmpty() && catalog.bareFusion &&
+                            catalog.bareEntries.any { it.model.name == resolved.model.name } -> bareSpec(catalog, resolved)
+                        else -> resolved
+                    }
                 }
                 val vSpec = if (isVertexModel(spec)) spec else null
                 val rSpec = if (isRobinModel(spec)) spec else null

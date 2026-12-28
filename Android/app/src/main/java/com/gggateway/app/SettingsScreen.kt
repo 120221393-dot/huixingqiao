@@ -469,6 +469,11 @@ internal fun SettingsAccessScreen(runtime: BridgeRuntime, nav: BridgeNavigation,
                 save { it.copy(fusionMode = enabled) }
             }
             SettingsDescription("开启后，不同渠道（pg- / ver- / rb- / ai-）的同名模型会合并为 fusion-<模型> 虚拟模型并出现在模型目录与 /v1/models 中；每次请求到达时由后台在该模型可用的渠道里随机挑选一个调用，同一请求内不会切换渠道。原渠道模型 ID 继续可用，开关即时生效。")
+            HorizontalDivider()
+            ToggleSetting("同模型渠道融合（无前缀）", config.bareFusionMode) { enabled ->
+                save { it.copy(bareFusionMode = enabled) }
+            }
+            SettingsDescription("开启后，客户端从 /v1/models 拉取的模型不再带渠道前缀（pg- / ver- / rb- / ai-），每个模型只出现一次；每次请求到达时由后台在提供该模型的渠道中随机挑选一个调用（渠道混合），同一请求内不会切换渠道。带前缀的模型 ID 仍可继续使用，开关即时生效。")
         }
 
         settingsSection("API Key", "开启局域网访问或隧道时 API Key 不能为空。") {

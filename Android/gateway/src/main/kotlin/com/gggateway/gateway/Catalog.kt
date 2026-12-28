@@ -111,12 +111,21 @@ data class Catalog(
     val vertexModels: List<CatalogModel> = emptyList(),
     /** Virtual `fusion-` models (only populated when fusion mode is enabled). */
     val fusionEntries: List<FusionEntry> = emptyList(),
+    /** 同模型渠道融合（无前缀）条目：每个模型只出现一次，名称不带渠道前缀（仅在该开关开启时填充）。 */
+    val bareEntries: List<FusionEntry> = emptyList(),
+    /** 是否处于同模型渠道融合（无前缀）列表模式。 */
+    val bareFusion: Boolean = false,
 ) {
     val models: List<CatalogModel> get() = entries.filter { it.requiresTier == null }.map { it.model }
 
-    /** Every model-id exposed by /v1/models and /v1beta/models: account pool, extra channels, then fused models. */
+    /**
+     * Every model-id exposed by /v1/models and /v1beta/models.
+     * In bare fusion mode only the unprefixed fused ids are listed (one per model);
+     * otherwise: account pool, extra channels, then `fusion-` models.
+     */
     val allModels: List<CatalogModel>
-        get() = models + vertexModels + fusionEntries.map { it.model }
+        get() = if (bareFusion && bareEntries.isNotEmpty()) bareEntries.map { it.model }
+        else models + vertexModels + fusionEntries.map { it.model }
 
     // Only direct requests use this fallback. The public listing stays tied to discovery.
     internal fun requestEntry(name: String): CatalogEntry? =
@@ -147,6 +156,7 @@ data class Catalog(
             if (thinking != null && !fused.model.supportsThinkingVariant(thinking)) return null
             return ModelSpec(requested, fused.model, thinking)
         }
+        if (bareFusion) resolveBare(requested)?.let { return it }
         var name = requested.removePrefix("pg-")
         val suffix = thinkingSuffixes.firstOrNull { name.endsWith(it) }
         val thinking = suffix?.removePrefix("-")?.uppercase()
@@ -156,6 +166,18 @@ data class Catalog(
             ?: return null
         if (thinking != null && !known.supportsThinkingVariant(thinking)) return null
         return ModelSpec(requested, known, thinking)
+    }
+
+    /** 同模型渠道融合：解析无前缀模型名（含思考档位后缀），返回虚拟模型规格。 */
+    private fun resolveBare(requested: String): ModelSpec? {
+        var name = requested
+        val suffix = thinkingSuffixes.firstOrNull { name.endsWith(it) }
+        val thinking = suffix?.removePrefix("-")?.uppercase()
+        if (suffix != null) name = name.removeSuffix(suffix)
+        if (isExcludedAlias(name)) return null
+        val entry = bareEntries.firstOrNull { it.model.name == name } ?: return null
+        if (thinking != null && !entry.model.supportsThinkingVariant(thinking)) return null
+        return ModelSpec(requested, entry.model, thinking)
     }
 
     fun list(protocol: ApiProtocol, query: Map<String, String>): JsonElement = when (protocol) {
@@ -303,7 +325,8 @@ data class Catalog(
             }.distinctBy { it.name }
         }
 
-        fun merge(accounts: List<Account>, vertexModels: List<CatalogModel> = emptyList(), fusion: Boolean = false): Catalog {
+        fun merge(accounts: List<Account>, vertexModels: List<CatalogModel> = emptyList(),
+                  fusion: Boolean = false, bareFusion: Boolean = false): Catalog {
             val loggedIn = accounts.filter { it.enabled && it.signedIn && !it.loginRequired }
             val defaults = loggedIn.none { account ->
                 account.models.orEmpty().any { it.name.matches(validId) && !isExcludedAlias(it.name) }
@@ -337,14 +360,14 @@ data class Catalog(
             if (defaults && loggedIn.isEmpty()) {
                 // 没有已登录的 Playground 账号时，内置目录仅作为预览，不参与融合模型。
                 val fusionEntries = if (fusion) FusionModels.build(emptyList(), vertexModels) else emptyList()
-                return Catalog(builtIn.map { CatalogEntry(it, emptySet()) }, true, vertexModels, fusionEntries)
+                val bareEntries = if (bareFusion) FusionModels.build(emptyList(), vertexModels, bare = true) else emptyList()
+                return Catalog(builtIn.map { CatalogEntry(it, emptySet()) }, true, vertexModels, fusionEntries, bareEntries, bareFusion)
             }
             val sorted = entries.values.sortedBy { it.model.name }
-            val fusionEntries = if (fusion) {
-                val pgAvailable = sorted.filter { it.requiresTier == null && it.accountIds.isNotEmpty() }.map { it.model }
-                FusionModels.build(pgAvailable, vertexModels)
-            } else emptyList()
-            return Catalog(sorted, defaults, vertexModels, fusionEntries)
+            val pgAvailable = sorted.filter { it.requiresTier == null && it.accountIds.isNotEmpty() }.map { it.model }
+            val fusionEntries = if (fusion) FusionModels.build(pgAvailable, vertexModels) else emptyList()
+            val bareEntries = if (bareFusion) FusionModels.build(pgAvailable, vertexModels, bare = true) else emptyList()
+            return Catalog(sorted, defaults, vertexModels, fusionEntries, bareEntries, bareFusion)
         }
 
         private val builtIn = listOf("gemini-3-flash-preview", "gemini-3.1-flash-lite", "gemini-3.1-pro-preview",
@@ -386,6 +409,7 @@ data class Catalog(
                     GeminiApiModels.PREFIX -> "google-aistudio-free"
                     RobinModels.PREFIX -> "google-robin"
                     FusionModels.PREFIX -> "fusion"
+                    "" -> "fusion"
                     else -> "google-aistudio-playground"
                 }),
                 "minimum_tier" to value(model.minimumTierName),

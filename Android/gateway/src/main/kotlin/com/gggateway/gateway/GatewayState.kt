@@ -153,6 +153,8 @@ data class GatewayConfig(
     val compatibleRoutes: Boolean = true,
     /** 融合模式：把不同渠道的相同模型合并为 `fusion-` 虚拟模型，后台随机选择渠道调用。 */
     val fusionMode: Boolean = false,
+    /** 同模型渠道融合（无前缀）：/v1/models 列表不再带渠道前缀，每个模型只列一次，请求时后台随机选渠道。 */
+    val bareFusionMode: Boolean = false,
     val sseKeepalive: Boolean = true,
     val tunnelPreHeaderKeepalive: Boolean = true,
     val keepAwake: Boolean = true,

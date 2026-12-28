@@ -97,4 +97,96 @@ class FusionTest {
         assertTrue(off.usesDefaults)
         assertTrue(off.fusionEntries.isEmpty(), "built-in preview models must not be routed without a signed-in account")
     }
+
+    @Test fun bareBuildKeepsEveryModelOnceWithoutChannelPrefix() {
+        val pgModels = listOf(
+            CatalogModel(name = "gemini-3-flash-preview", displayName = "Gemini 3 Flash Preview"),
+            CatalogModel(name = "pg-only-model"),
+        )
+        val extras = listOf(
+            VertexModels.model("gemini-3-flash-preview"),
+            GeminiApiModels.model("gemini-3-flash-preview"),
+            GeminiApiModels.model("ai-only-model"),
+        )
+        val entries = FusionModels.build(pgModels, extras, bare = true)
+        assertEquals(listOf("ai-only-model", "gemini-3-flash-preview", "pg-only-model"), entries.map { it.model.name })
+        val shared = entries.first { it.model.name == "gemini-3-flash-preview" }
+        assertEquals("gemini-3-flash-preview", shared.model.id, "bare fusion ids must not carry a channel prefix")
+        assertEquals("", shared.model.prefix)
+        assertEquals(listOf(FusionChannel.PLAYGROUND, FusionChannel.VERTEX, FusionChannel.GEMINI_API), shared.channels)
+        assertTrue(shared.model.description.orEmpty().contains("同模型渠道融合"))
+        assertTrue(shared.model.description.orEmpty().contains("随机"))
+        assertContains(shared.model.description.orEmpty(), "Playground")
+        // Single-channel models are still listed once and routed to their only channel.
+        assertEquals(listOf(FusionChannel.PLAYGROUND), entries.first { it.model.name == "pg-only-model" }.channels)
+        assertEquals(listOf(FusionChannel.GEMINI_API), entries.first { it.model.name == "ai-only-model" }.channels)
+    }
+
+    @Test fun catalogBareFusionListsUniqueUnprefixedModelsAndRoutes() {
+        val account = Account(
+            label = "bare-account",
+            signedIn = true,
+            models = listOf(
+                CatalogModel(name = "gemini-3-flash-preview", displayName = "Gemini 3 Flash Preview"),
+                CatalogModel(name = "gemini-3.8-flash", displayName = "Gemini 3.8 Flash", thinkingLevels = listOf("LOW", "HIGH")),
+            ),
+        )
+        val extra = listOf(
+            VertexModels.model("gemini-3-flash-preview"),
+            VertexModels.model("gemini-3.8-flash"),
+            GeminiApiModels.model("gemini-3.8-flash"),
+        )
+
+        val off = Catalog.merge(listOf(account), extra, bareFusion = false)
+        assertTrue(off.bareEntries.isEmpty())
+        assertTrue(off.allModels.all { it.prefix.isNotEmpty() }, "default listing keeps channel prefixes")
+
+        val on = Catalog.merge(listOf(account), extra, bareFusion = true)
+        assertEquals(listOf("gemini-3-flash-preview", "gemini-3.8-flash"), on.bareEntries.map { it.model.id })
+        val ids = on.allModels.map { it.id }
+        assertEquals(ids.distinct(), ids, "each model must be listed only once")
+        assertEquals(listOf("gemini-3-flash-preview", "gemini-3.8-flash"), ids)
+        assertTrue(ids.none { it.startsWith("pg-") || it.startsWith("ver-") || it.startsWith("ai-") || it.startsWith("rb-") })
+
+        val resolved = assertNotNull(on.resolve("gemini-3.8-flash-high"))
+        assertEquals("HIGH", resolved.thinking)
+        assertEquals("", resolved.model.prefix)
+        assertEquals("gemini-3.8-flash-high", resolved.requestId)
+        assertEquals(
+            listOf(FusionChannel.PLAYGROUND, FusionChannel.VERTEX, FusionChannel.GEMINI_API),
+            on.bareEntries.first { it.model.name == "gemini-3.8-flash" }.channels,
+        )
+        // Prefixed ids keep resolving to their original channel so existing clients do not break.
+        val pinned = assertNotNull(on.resolve("pg-gemini-3.8-flash"))
+        assertEquals("pg-", pinned.model.prefix)
+        assertNull(on.resolve("gemini-9-experimental"))
+
+        val openAi = parseJson(on.list(ApiProtocol.OPENAI, emptyMap()).toString())
+        val listed = openAi["data"].items.associateBy { it["id"].text.orEmpty() }
+        assertEquals(setOf("gemini-3-flash-preview", "gemini-3.8-flash"), listed.keys)
+        assertTrue(listed.values.all { it["owned_by"].text == "fusion" })
+    }
+
+    @Test fun bareFusionListingTakesPrecedenceOverClassicFusion() {
+        val account = Account(
+            label = "both-account",
+            signedIn = true,
+            models = listOf(CatalogModel(name = "gemini-3-flash-preview"), CatalogModel(name = "gemini-3.8-flash")),
+        )
+        val extra = listOf(VertexModels.model("gemini-3-flash-preview"), VertexModels.model("gemini-3.8-flash"))
+        val both = Catalog.merge(listOf(account), extra, fusion = true, bareFusion = true)
+        val ids = both.allModels.map { it.id }
+        assertEquals(listOf("gemini-3-flash-preview", "gemini-3.8-flash"), ids)
+        assertTrue(ids.none { it.startsWith(FusionModels.PREFIX) })
+        assertNotNull(both.resolve("fusion-gemini-3.8-flash"), "classic fusion ids stay resolvable when both switches are on")
+    }
+
+    @Test fun bareFusionPreviewWithoutPlaygroundAccountUsesAvailableExtraChannels() {
+        val preview = Catalog.merge(emptyList(), VertexModels.list() + GeminiApiModels.list(), bareFusion = true)
+        assertTrue(preview.usesDefaults)
+        val ids = preview.allModels.map { it.id }
+        assertTrue(ids.isNotEmpty())
+        assertEquals(ids.distinct(), ids)
+        assertTrue(ids.none { it.startsWith("pg-") || it.startsWith("ver-") || it.startsWith("ai-") || it.startsWith("rb-") })
+    }
 }

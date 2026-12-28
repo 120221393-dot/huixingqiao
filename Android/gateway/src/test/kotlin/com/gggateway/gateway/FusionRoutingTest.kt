@@ -78,12 +78,14 @@ class FusionRoutingTest {
     private suspend fun withFusionGateway(
         upstream: DualUpstream,
         fusion: Boolean,
+        bareFusion: Boolean = false,
         test: suspend (port: Int, key: String, invocations: InvocationStore) -> Unit,
     ) {
         val root = Files.createTempDirectory("fusion-routing-test").toFile()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val port = ServerSocket(0).use { it.localPort }
-        val config = GatewayConfig(port = port, ipv6Loopback = false, saveCaptures = false, fusionMode = fusion)
+        val config = GatewayConfig(port = port, ipv6Loopback = false, saveCaptures = false,
+            fusionMode = fusion, bareFusionMode = bareFusion)
         val preferences = GatewayPreferences(
             config = config,
             vertexKeys = listOf(
@@ -205,6 +207,86 @@ class FusionRoutingTest {
                 assertEquals(404, reply.statusCode())
                 assertContains(reply.body(), "融合模式未开启")
                 assertEquals(0, upstream.aiHits.get() + upstream.vertexHits.get())
+            }
+        } finally {
+            upstream.close()
+        }
+    }
+
+    @Test fun bareFusionListsPrefixFreeUniqueModelsAndRandomlyRoutesAcrossChannels() = runBlocking {
+        val upstream = DualUpstream()
+        try {
+            withFusionGateway(upstream, fusion = false, bareFusion = true) { port, key, invocations ->
+                val http = client()
+                val models = http.send(
+                    HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/v1/models"))
+                        .header("x-api-key", key).build(),
+                    HttpResponse.BodyHandlers.ofString(),
+                )
+                assertEquals(200, models.statusCode())
+                val listed = parseJson(models.body())["data"].items.mapNotNull { it["id"].text }
+                assertContains(listed, "gemini-3.1-flash-lite")
+                assertEquals(listed.distinct(), listed, "each model must be listed only once")
+                val knownPrefixes = listOf("pg-", "ver-", "rb-", "ai-", FusionModels.PREFIX)
+                assertTrue(listed.none { id -> knownPrefixes.any { id.startsWith(it) } },
+                    "bare fusion listing must not expose channel prefixes: $listed")
+
+                val rounds = 20
+                var aiResponses = 0
+                var vertexResponses = 0
+                repeat(rounds) {
+                    val reply = post(http, port, key, "gemini-3.1-flash-lite")
+                    assertEquals(200, reply.statusCode(), "bare fusion request #$it failed: ${reply.body().take(300)}")
+                    when {
+                        reply.body().contains("from-ai") -> aiResponses++
+                        reply.body().contains("from-ver") -> vertexResponses++
+                        else -> error("unexpected bare fusion reply: ${reply.body().take(300)}")
+                    }
+                }
+                assertEquals(rounds, aiResponses + vertexResponses)
+                assertTrue(aiResponses > 0 && vertexResponses > 0,
+                    "20 random bare fusion requests must hit both channels (ai=$aiResponses, vertex=$vertexResponses)")
+                assertEquals(aiResponses, upstream.aiHits.get())
+                assertEquals(vertexResponses, upstream.vertexHits.get())
+
+                withTimeout(5000) { invocations.revision.first { it >= rounds.toLong() } }
+                val records = invocations.query(0).filter { it.model == "gemini-3.1-flash-lite" }
+                assertEquals(rounds, records.size)
+                assertEquals(setOf("vertex", "gemini-api"), records.map { it.channel }.toSet())
+                assertTrue(records.all { it.status == InvocationStatus.SUCCESS })
+                assertTrue(records.all { it.upstreamModel.startsWith("ver-") || it.upstreamModel.startsWith("ai-") })
+
+                // Prefixed ids keep working alongside the unprefixed listing.
+                val explicitAi = post(http, port, key, "ai-gemini-3.1-flash-lite")
+                assertEquals(200, explicitAi.statusCode())
+                assertContains(explicitAi.body(), "from-ai")
+                val explicitVer = post(http, port, key, "ver-gemini-3.1-flash-lite")
+                assertEquals(200, explicitVer.statusCode())
+                assertContains(explicitVer.body(), "from-ver")
+
+                val unknown = post(http, port, key, "gemini-9-experimental")
+                assertEquals(404, unknown.statusCode())
+            }
+        } finally {
+            upstream.close()
+        }
+    }
+
+    @Test fun disabledBareFusionKeepsPrefixedListing() = runBlocking {
+        val upstream = DualUpstream()
+        try {
+            withFusionGateway(upstream, fusion = false, bareFusion = false) { port, key, _ ->
+                val http = client()
+                val models = http.send(
+                    HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/v1/models"))
+                        .header("x-api-key", key).build(),
+                    HttpResponse.BodyHandlers.ofString(),
+                )
+                val listed = parseJson(models.body())["data"].items.mapNotNull { it["id"].text }
+                assertContains(listed, "ver-gemini-3.1-flash-lite")
+                assertContains(listed, "ai-gemini-3.1-flash-lite")
+                assertTrue("gemini-3.1-flash-lite" !in listed, "bare ids must not be listed while the switch is off: $listed")
+                assertTrue(listed.all { id -> listOf("pg-", "ver-", "rb-", "ai-").any { id.startsWith(it) } })
             }
         } finally {
             upstream.close()
