@@ -614,6 +614,14 @@ private fun InvocationList(runtime: BridgeRuntime, nav: BridgeNavigation, query:
                     }
                 }
             }
+            if (!preferences.config.retainInvocations) item {
+                Text(
+                    "「保留调用记录」已关闭：本次记录只在 App 运行期间可见，关闭 App 后将看不到。可在 设置 → 数据 → 调用记录 中重新开启。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(bottom = 4.dp),
+                )
+            }
             if (shown.isEmpty()) item { EmptyContent(if (filtered) "没有符合当前筛选的调用记录" else "暂无调用记录") }
             dayGroups.forEachIndexed { index, group ->
                 stickyHeader(key = "inv-day-$index-${group.day}") {

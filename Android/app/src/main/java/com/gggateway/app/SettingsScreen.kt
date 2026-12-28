@@ -1,8 +1,10 @@
 package com.gggateway.app
 
+import android.content.ContentValues
 import android.content.Intent
 import android.net.Uri
 import android.os.PowerManager
+import android.provider.MediaStore
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -81,6 +83,8 @@ import com.gggateway.gateway.Appearance
 import com.gggateway.gateway.CloudflareTunnelPhase
 import com.gggateway.gateway.CloudflareTunnelStatus
 import com.gggateway.gateway.CloudflareTunnelToken
+import com.gggateway.gateway.ErrorCategory
+import com.gggateway.gateway.ErrorEntry
 import com.gggateway.gateway.GatewayConfig
 import com.gggateway.gateway.GatewayPhase
 import com.gggateway.gateway.InvocationStatus
@@ -232,6 +236,11 @@ internal fun SettingsScreen(runtime: BridgeRuntime, nav: BridgeNavigation, confi
     val captureSummary = remember(config.saveCaptures, captureBytes) {
         buildCaptureSummary(config.saveCaptures, captureBytes)
     }
+    val errorEntries by runtime.errors.entries.collectAsStateWithLifecycle()
+    val errorsSummary = remember(errorEntries.size) {
+        if (errorEntries.isEmpty()) SettingsSummary("暂无报错")
+        else SettingsSummary("${errorEntries.size} 条报错 · 自动分类", tone = SettingsTone.WARNING)
+    }
     val aboutSummary = remember(updateStatus, shortVersion, runtime.updateChecker.isEnabled) {
         val available = if (runtime.updateChecker.isEnabled) updateStatus as? ReleaseUpdateCoordinator.Status.Available else null
         if (available != null && !available.checkFailed && !available.skipped) {
@@ -354,6 +363,13 @@ internal fun SettingsScreen(runtime: BridgeRuntime, nav: BridgeNavigation, confi
                 title = "请求与响应",
                 summary = captureSummary,
                 onClick = { nav.open(Page.SettingsCaptures) },
+            )
+            SettingsGroupDivider(hasIcon = true)
+            SettingsNavigationRow(
+                icon = BridgeIcons.Bolt,
+                title = "错误中心",
+                summary = errorsSummary,
+                onClick = { nav.open(Page.SettingsErrors) },
             )
         }
 
@@ -943,6 +959,148 @@ internal fun SettingsCapturesScreen(runtime: BridgeRuntime, config: GatewayConfi
             },
         )
     }
+}
+
+@Composable
+internal fun SettingsErrorsScreen(runtime: BridgeRuntime, nav: BridgeNavigation) {
+    val scope = rememberCoroutineScope()
+    val toast = LocalToast.current
+    val context = LocalContext.current
+    val entries by runtime.errors.entries.collectAsStateWithLifecycle()
+    var expanded by remember { mutableStateOf(setOf<ErrorCategory>()) }
+    var confirmClear by remember { mutableStateOf(false) }
+    var exportMessage by remember { mutableStateOf<String?>(null) }
+    val grouped = remember(entries) { entries.groupBy { it.categoryValue } }
+    val timeFormat = remember { SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()) }
+
+    fun export() {
+        scope.perform(runtime) {
+            try {
+                val text = runtime.errors.exportText()
+                val json = runtime.errors.exportJson()
+                val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.getDefault()).format(Date())
+                val textName = "汇星桥报错-$stamp.txt"
+                val jsonName = "汇星桥报错-$stamp.json"
+                saveTextToDownloads(context, textName, "text/plain", text)
+                saveTextToDownloads(context, jsonName, "application/json", json)
+                exportMessage = "已导出到 Download/$textName、Download/$jsonName"
+                toast("已导出到 Download/")
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                exportMessage = "导出失败：${error.message ?: error.javaClass.simpleName}"
+            }
+        }
+    }
+
+    LazyColumn(Modifier.fillMaxSize().imePadding(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        item {
+            Text(
+                "报错条目保存在本机（应用私有目录），按类型自动分类；可随时清空，或导出到手机 Download/ 目录。",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                FilledTonalButton(onClick = { export() }, enabled = entries.isNotEmpty()) { Text("导出到 Download/") }
+                TextButton(onClick = { confirmClear = true }, enabled = entries.isNotEmpty()) {
+                    Text("清空报错", color = MaterialTheme.colorScheme.error)
+                }
+            }
+        }
+        exportMessage?.let { msg ->
+            item { Text(msg, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary) }
+        }
+        if (entries.isEmpty()) item { EmptyContent("暂无报错记录") }
+        ErrorCategory.entries.forEach { category ->
+            val list = grouped[category].orEmpty()
+            if (list.isEmpty()) return@forEach
+            item(key = "cat-${category.name}") {
+                GatewayCard {
+                    Row(
+                        Modifier.fillMaxWidth().clickable {
+                            expanded = if (category in expanded) expanded - category else expanded + category
+                        },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text("${category.label} · ${list.size} 条", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                            Text(category.hint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Icon(
+                            if (category in expanded) Icons.Outlined.KeyboardArrowDown else Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+                            contentDescription = null,
+                        )
+                    }
+                    if (category in expanded) {
+                        list.take(100).forEach { entry ->
+                            HorizontalDivider(Modifier.padding(vertical = 6.dp))
+                            Column(
+                                Modifier.fillMaxWidth().clickable { nav.open(Page.Invocation(entry.requestId)) }
+                                    .padding(vertical = 2.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    listOfNotNull(
+                                        timeFormat.format(Date(entry.time)),
+                                        entry.model.ifBlank { null },
+                                        entry.accountLabel.ifBlank { null },
+                                        entry.httpStatus?.let { "HTTP $it" },
+                                    ).joinToString(" · "),
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Text(entry.message.ifBlank { "—" }, style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                        if (list.size > 100) {
+                            Text("仅显示最近 100 条", style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (confirmClear) AlertDialog(
+        onDismissRequest = { confirmClear = false },
+        title = { Text("清空全部报错？") },
+        text = { Text("将清空本地保存的全部报错条目（不影响调用记录与请求响应）。") },
+        dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("取消") } },
+        confirmButton = {
+            TextButton(onClick = {
+                confirmClear = false
+                scope.perform(runtime) {
+                    runtime.errors.clear()
+                    toast("已清空报错")
+                }
+            }) { Text("清空", color = MaterialTheme.colorScheme.error) }
+        },
+    )
+}
+
+/** 固定写到手机公共 Download/ 目录（MediaStore，无需额外存储权限）。 */
+private fun saveTextToDownloads(context: android.content.Context, name: String, mime: String, content: String): String {
+    val resolver = context.contentResolver
+    val values = ContentValues().apply {
+        put(MediaStore.Downloads.DISPLAY_NAME, name)
+        put(MediaStore.Downloads.MIME_TYPE, mime)
+        put(MediaStore.Downloads.IS_PENDING, 1)
+    }
+    val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+        ?: throw java.io.IOException("无法在 Download 目录创建文件")
+    try {
+        resolver.openOutputStream(uri)?.use { output -> output.write(content.toByteArray(Charsets.UTF_8)) }
+            ?: throw java.io.IOException("无法写入 Download 文件")
+        val done = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+        resolver.update(uri, done, null, null)
+    } catch (error: Exception) {
+        runCatching { resolver.delete(uri, null, null) }
+        throw error
+    }
+    return name
 }
 
 @Composable

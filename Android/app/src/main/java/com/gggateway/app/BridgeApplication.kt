@@ -13,6 +13,7 @@ import androidx.core.content.ContextCompat
 import com.gggateway.gateway.Account
 import com.gggateway.gateway.CloudflareTunnelClient
 import com.gggateway.gateway.DiagnosticRedaction
+import com.gggateway.gateway.ErrorStore
 import com.gggateway.gateway.GatewayConfig
 import com.gggateway.gateway.GatewayFailure
 import com.gggateway.gateway.GatewayPhase
@@ -108,6 +109,7 @@ class BridgeRuntime(val context: Context) {
     private val config = { state.snapshot.config }
     val logs = RuntimeLogStore(context.noBackupFilesDir.resolve("runtime-logs"), config, scope)
     val invocations = InvocationStore(context.noBackupFilesDir.resolve("invocations"), config)
+    val errors = ErrorStore(context.noBackupFilesDir.resolve("errors"))
     val captures = RawTrafficStore(context.noBackupFilesDir.resolve("captures"), config)
     val quotas = ModelQuotaStore(context.noBackupFilesDir.resolve("model-quotas.json"))
     val signers: AndroidSignerPool = AndroidSignerPool(
@@ -134,7 +136,7 @@ class BridgeRuntime(val context: Context) {
     val geminiApi: com.gggateway.gateway.GeminiApiClient = com.gggateway.gateway.GeminiApiClient(state, logs)
     internal val power = RequestPower(context)
     val gateway = LocalGateway(state, client, invocations, logs, captures, power,
-        elapsedTime = SystemClock::elapsedRealtime, vertex = vertex, robin = robin, geminiApi = geminiApi)
+        elapsedTime = SystemClock::elapsedRealtime, vertex = vertex, robin = robin, geminiApi = geminiApi, errors = errors)
     val tunnel = CloudflareTunnelClient(
         localPortProvider = { gateway.boundPort },
         apiKeyProvider = { state.snapshot.config.apiKey },
@@ -151,7 +153,9 @@ class BridgeRuntime(val context: Context) {
             signers.supportIssue()
         }
         captures.load()
+        errors.load()
         invocations.prune()
+        if (!settingsUnreadable.value) runCatching { migrateDataDefaults() }
         runCatching { context.cacheDir.resolve("last_auth_failure_diag.json").delete() }
         if (!settingsUnreadable.value) {
             cleanWebProfiles()
@@ -184,6 +188,26 @@ class BridgeRuntime(val context: Context) {
     }
 
     suspend fun awaitInitialization() { initialize.await() }
+
+    /**
+     * 一次性升级旧默认值：默认保存每次请求的输入输出（请求与响应，便于在调用记录里直接查看），
+     * 并把仍是旧默认值的存储上限提升到 500MB；用户手动改过的值（非旧默认）不会被覆盖。
+     */
+    private suspend fun migrateDataDefaults() {
+        val prefs = context.getSharedPreferences("hxq-migrations", Context.MODE_PRIVATE)
+        if (prefs.getBoolean("record_defaults_v2", false)) return
+        state.update { current ->
+            val c = current.config
+            val next = c.copy(
+                saveCaptures = true,
+                invocationLimitMB = if (c.invocationLimitMB == 100) 500 else c.invocationLimitMB,
+                captureLimitMB = if (c.captureLimitMB == 200) 500 else c.captureLimitMB,
+                captureHours = if (c.captureHours == 168) 720 else c.captureHours,
+            ).normalized()
+            if (next == c) current else current.copy(config = next)
+        }
+        prefs.edit().putBoolean("record_defaults_v2", true).apply()
+    }
 
     fun toggle() {
         val start = !serviceRequested.value
@@ -268,6 +292,7 @@ class BridgeRuntime(val context: Context) {
                     BackupRestore.writeTextEntry(zip, BackupRestore.ENTRY_PROXY, proxyRaw)
                     val dataRoot = context.noBackupFilesDir
                     BackupRestore.addDir(zip, BackupRestore.DATA_PREFIX + "invocations", File(dataRoot, "invocations"))
+                    BackupRestore.addDir(zip, BackupRestore.DATA_PREFIX + "errors", File(dataRoot, "errors"))
                     BackupRestore.addDir(zip, BackupRestore.DATA_PREFIX + "runtime-logs", File(dataRoot, "runtime-logs"))
                     BackupRestore.addDir(zip, BackupRestore.DATA_PREFIX + "captures", File(dataRoot, "captures"))
                     BackupRestore.addFile(zip, BackupRestore.DATA_PREFIX + "model-quotas.json", File(dataRoot, "model-quotas.json"))
@@ -300,6 +325,7 @@ class BridgeRuntime(val context: Context) {
                     withContext(Dispatchers.IO) {
                         val dataRoot = context.noBackupFilesDir
                         copyInto(File(staging, "invocations"), File(dataRoot, "invocations"))
+                        copyInto(File(staging, "errors"), File(dataRoot, "errors"))
                         copyInto(File(staging, "runtime-logs"), File(dataRoot, "runtime-logs"))
                         copyInto(File(staging, "captures"), File(dataRoot, "captures"))
                         val quotasFile = File(staging, "model-quotas.json")
@@ -309,6 +335,7 @@ class BridgeRuntime(val context: Context) {
                     }
                     // 4. 触发重载
                     captures.load()
+                    errors.load()
                     invocations.prune()
                     logs.prune()
                     storageProblem.value = null

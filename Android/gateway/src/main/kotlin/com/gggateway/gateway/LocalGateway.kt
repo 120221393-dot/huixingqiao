@@ -93,6 +93,8 @@ class LocalGateway(
     private val robin: RobinClient? = null,
     /** Gemini API free-tier channel (`ai-` models): pasted `AIza.` keys on the public Gemini API endpoint. */
     private val geminiApi: GeminiApiClient? = null,
+    /** 本地错误中心：失败请求自动分类后写入 errors.jsonl。 */
+    private val errors: ErrorStore? = null,
 ) {
     private val lifecycle = Mutex()
     private val listeners = mutableListOf<EmbeddedServer<GatewayCioEngine, CIOApplicationEngine.Configuration>>()
@@ -556,6 +558,9 @@ class LocalGateway(
                     if (estimate != null) trace.update { it.copy(estimatedUsd = estimate) }
                 }
                 trace.finish(end, code, errorMessage, captureId, response?.groundingSources ?: 0)
+                if (end != InvocationStatus.SUCCESS) {
+                    runCatching { errors?.record(ErrorEntry.from(trace.record)) }
+                }
                 if (end != InvocationStatus.SUCCESS) logs.log("Request", "[${trace.record.id.take(6)}] HTTP $code $errorMessage", LogLevel.WARN)
             }
         }
