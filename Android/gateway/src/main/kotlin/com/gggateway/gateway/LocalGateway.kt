@@ -429,7 +429,9 @@ class LocalGateway(
                 val name = target?.groupValues?.get(1)
                     ?: request["model"].text?.takeIf(String::isNotBlank)
                     ?: "pg-${Playground.BOOTSTRAP_MODEL}"
-                val delivery = requestedDelivery ?: if (request["stream"].boolean == true) Delivery.SSE else Delivery.ONE
+                val streamRequested = request["stream"].boolean == true ||
+                    request["stream"].text.equals("true", ignoreCase = true)
+                val delivery = requestedDelivery ?: if (streamRequested) Delivery.SSE else Delivery.ONE
                 val safeName = diagnosticField(name, 256)
                 trace.update { it.copy(model = safeName, delivery = delivery.label) }
                 val spec = resolveModel(name, catalog).let { resolved ->
@@ -648,7 +650,6 @@ class LocalGateway(
                             }
                             suspend fun writeStreamEvent(event: OutputEvent) {
                                 val terminal = delivery == Delivery.SSE && event.isTerminal(protocol)
-                                val watchRemainingUpstream = terminal && protocol == ApiProtocol.GEMINI
                                 if (terminal) {
                                     // Pause callback strictly across the terminal flush so a loopback close cannot race before terminalDelivered is set.
                                     ensureLive(id)
@@ -657,11 +658,10 @@ class LocalGateway(
                                 write(event)
                                 if (terminal) {
                                     terminalDelivered = true
-                                    if (watchRemainingUpstream) {
-                                        // Re-arm immediately so a hanging upstream still cancels on peer close while preserving 200.
-                                        armDisconnect()
-                                        ensureLive(id)
-                                    }
+                                    // Re-arm immediately so a client that stops right after the terminal frame still cancels
+                                    // any trailing work (usage chunk / [DONE] / captures) while preserving the 200 result.
+                                    armDisconnect()
+                                    ensureLive(id)
                                 }
                             }
                             if (committedEarly) {

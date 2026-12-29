@@ -421,7 +421,7 @@ class GeminiApiClient(
                         throw failure
                     }
                     markRouteSuccess(route)
-                    val totalTokens = readStream(call, response, trace, sink, idleTimeout)
+                    val totalTokens = withCallCancellation(call) { readStream(call, response, trace, sink, idleTimeout) }
                     if (totalTokens < 0L) throw IOException("上游返回空流")
                     route.runtime.recordTokens(System.currentTimeMillis(), totalTokens)
                     return

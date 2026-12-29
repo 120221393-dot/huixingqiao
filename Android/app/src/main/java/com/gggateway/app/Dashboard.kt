@@ -71,6 +71,7 @@ import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
@@ -313,6 +314,36 @@ internal fun Dashboard(runtime: BridgeRuntime, nav: BridgeNavigation, phase: Gat
                             starting = starting,
                             enabled = canStop || (!needsRecovery && webViewIssue == null),
                             onClick = toggle,
+                        )
+                    }
+                    HorizontalDivider()
+                    val fusionOn = preferences.config.bareFusionMode
+                    Row(
+                        Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small)
+                            .clickable(onClickLabel = "切换模型渠道融合") {
+                                scope.perform(runtime) {
+                                    runtime.saveConfig { it.copy(bareFusionMode = !it.bareFusionMode) }
+                                }
+                            }.padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("模型渠道融合", style = MaterialTheme.typography.labelLarge)
+                            Text(
+                                if (fusionOn) "已开启：同名模型合并为一个，模型列表不带渠道前缀，请求随机在可用渠道间调用"
+                                else "开启后不同渠道的同名模型合并为一个，模型列表不带渠道前缀",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = fusionOn,
+                            onCheckedChange = { enabled ->
+                                scope.perform(runtime) {
+                                    runtime.saveConfig { it.copy(bareFusionMode = enabled) }
+                                }
+                            },
                         )
                     }
                     if (preferences.config.allowLan) {
@@ -1319,7 +1350,7 @@ internal fun ModelDetail(accounts: List<Account>, id: String, extraModels: List<
                         DetailValue("融合渠道", fusedChannels.joinToString(" / ") { "${it.prefix} ${it.label}" })
                     }
                     DetailValue("调度方式", "每次请求到达时在可用渠道中后台随机挑选一个调用；同一请求不会中途切换渠道")
-                    DetailValue("开关", if (bare) "设置 → 服务与接入 → 同模型渠道融合（无前缀）；关闭后恢复带前缀的模型列表" else "设置 → 服务与接入 → 融合模式；关闭后 fusion- 模型不可用，原渠道模型 ID 不受影响")
+                    DetailValue("开关", if (bare) "概览页「模型渠道融合」开关（也可在 设置 → 服务与接入 → 同模型渠道融合（无前缀）中切换）；关闭后恢复带前缀的模型列表" else "设置 → 服务与接入 → 融合模式；关闭后 fusion- 模型不可用，原渠道模型 ID 不受影响")
                 }
                 if (entry.accountIds.isNotEmpty()) {
                     val usable = accounts.filter { it.id in entry.accountIds && it.available && it.cooldown(model.name) == null }
