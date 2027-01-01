@@ -14,8 +14,13 @@ kotlin {
 // 构建时从 local.properties（已被 .gitignore 忽略）或环境变量读取，生成内部常量。
 // 缺失时生成空字符串，Robin 渠道会提示未配置而不是泄漏任何值。
 private fun localProperty(key: String): String {
-    val file = rootProject.file("local.properties")
-    if (!file.exists()) return ""
+    // Android 构建根目录在 Android/，桌面端（desktop/）复用本模块时需要回退到 Android/local.properties。
+    val candidates = listOf(
+        rootProject.file("local.properties"),
+        rootProject.file("Android/local.properties"),
+        rootProject.file("../Android/local.properties"),
+    )
+    val file = candidates.firstOrNull { it.isFile } ?: return ""
     val props = Properties()
     file.inputStream().use { props.load(it) }
     return props.getProperty(key).orEmpty()

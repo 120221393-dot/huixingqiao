@@ -1,8 +1,13 @@
 package com.gggateway.gateway
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
@@ -705,6 +710,14 @@ class RobinClient(
             val response = withTimeoutOrNull(headerTimeout * 1000L) { call.awaitRobin() }
                 ?: throw IOException("等待 Robin 上游响应头超时（${headerTimeout}s 内未收到响应头）")
             trace.headersReceived(response.code)
+            // 客户端中断时立刻取消上游调用，阻塞的 gRPC 流读取会马上返回，而不是等下一帧或空闲超时。
+            val cancelWatcher = CoroutineScope(currentCoroutineContext()).launch(cleanupDispatcher, start = CoroutineStart.UNDISPATCHED) {
+                try {
+                    awaitCancellation()
+                } finally {
+                    runCatching { call.cancel() }
+                }
+            }
             try {
                 val status = response.grpcStatus()
                 val message = response.grpcMessage()
@@ -894,6 +907,7 @@ class RobinClient(
                 }
                 return
             } finally {
+                cancelWatcher.cancel()
                 response.close()
             }
         }

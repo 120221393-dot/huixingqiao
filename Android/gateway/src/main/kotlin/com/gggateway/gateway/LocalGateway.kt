@@ -93,6 +93,8 @@ class LocalGateway(
     private val robin: RobinClient? = null,
     /** Gemini API free-tier channel (`ai-` models): pasted `AIza.` keys on the public Gemini API endpoint. */
     private val geminiApi: GeminiApiClient? = null,
+    /** 本地错误中心：失败请求自动分类后写入 errors.jsonl。 */
+    private val errors: ErrorStore? = null,
 ) {
     private val lifecycle = Mutex()
     private val listeners = mutableListOf<EmbeddedServer<GatewayCioEngine, CIOApplicationEngine.Configuration>>()
@@ -281,7 +283,17 @@ class LocalGateway(
             if (status.value != GatewayPhase.RUNNING) throw GatewayFailure(503, "本地服务正在启动，正在加载模型目录。")
             // All channels are listed by the same /v1/models and /v1beta/models endpoints.
             val extraModels = vertex?.models().orEmpty() + robin?.models().orEmpty() + geminiApi?.models().orEmpty()
-            val catalog = upstream.catalog().let { if (extraModels.isEmpty()) it else it.copy(vertexModels = extraModels) }
+            val baseCatalog = upstream.catalog().let { if (extraModels.isEmpty()) it else it.copy(vertexModels = extraModels) }
+            val catalog = if (config.fusionMode || config.bareFusionMode) {
+                val pgAvailable = baseCatalog.entries
+                    .filter { it.requiresTier == null && it.accountIds.isNotEmpty() }
+                    .map { it.model }
+                baseCatalog.copy(
+                    fusionEntries = if (config.fusionMode) FusionModels.build(pgAvailable, extraModels) else baseCatalog.fusionEntries,
+                    bareEntries = if (config.bareFusionMode) FusionModels.build(pgAvailable, extraModels, bare = true) else baseCatalog.bareEntries,
+                    bareFusion = config.bareFusionMode,
+                )
+            } else baseCatalog
             if (method == HttpMethod.Get && path.trimEnd('/') in setOf("/v1/models", "/v1beta/models")) {
                 val payload = try { catalog.list(protocol, query) } catch (error: IllegalArgumentException) { throw GatewayFailure(400, error.message.orEmpty()) }
                 call.json(payload)
@@ -320,6 +332,12 @@ class LocalGateway(
      * account-pool catalog exactly as before.
      */
     private fun resolveModel(name: String, catalog: Catalog): ModelSpec {
+        if (FusionModels.isFusionName(name)) {
+            if (!state.snapshot.config.fusionMode) {
+                throw GatewayFailure(404, "Unknown model: ${diagnosticField(name, 256)}（融合模式未开启）")
+            }
+            return catalog.resolve(name) ?: throw GatewayFailure(404, "Unknown fusion model: ${diagnosticField(name, 256)}")
+        }
         if (VertexModels.isVertexName(name)) {
             val client = vertex ?: throw GatewayFailure(503, "Vertex Express 渠道未启用。")
             return VertexModels.resolve(name) ?: throw GatewayFailure(404, "Unknown model: ${diagnosticField(name, 256)}")
@@ -338,6 +356,32 @@ class LocalGateway(
     private fun isVertexModel(spec: ModelSpec): Boolean = spec.model.prefix == VertexModels.PREFIX
     private fun isRobinModel(spec: ModelSpec): Boolean = spec.model.prefix == RobinModels.PREFIX
     private fun isGeminiApiModel(spec: ModelSpec): Boolean = spec.model.prefix == GeminiApiModels.PREFIX
+
+    /** 融合模式：为 `fusion-<model>` 随机挑选一个可用渠道，并换成该渠道的真实模型规格。 */
+    private fun fusionSpec(catalog: Catalog, spec: ModelSpec): ModelSpec =
+        pickFusedSpec(catalog.fusionEntries, catalog, spec, FusionModels.displayId(spec.model.name), "Unknown fusion model")
+
+    /** 同模型渠道融合：为无前缀模型名随机挑选一个可用渠道，并换成该渠道的真实模型规格。 */
+    private fun bareSpec(catalog: Catalog, spec: ModelSpec): ModelSpec =
+        pickFusedSpec(catalog.bareEntries, catalog, spec, spec.model.name, "未知的融合模型")
+
+    private fun pickFusedSpec(entries: List<FusionEntry>, catalog: Catalog, spec: ModelSpec, label: String, unknown: String): ModelSpec {
+        val entry = entries.firstOrNull { it.model.name == spec.model.name }
+            ?: throw GatewayFailure(404, "$unknown: ${diagnosticField(spec.requestId, 256)}")
+        val channel = entry.pick(spec.thinking) ?: throw GatewayFailure(
+            400,
+            "融合模型 $label 没有" +
+                (if (spec.thinking != null) "支持思考等级 ${spec.thinking} " else "可用的") + "渠道",
+        )
+        val base = entry.model.name
+        val resolved = when (channel) {
+            FusionChannel.PLAYGROUND -> catalog.resolve("pg-$base")
+            FusionChannel.VERTEX -> VertexModels.resolve("ver-$base")
+            FusionChannel.ROBIN -> robin?.resolve("rb-$base")
+            FusionChannel.GEMINI_API -> GeminiApiModels.resolve("ai-$base")
+        } ?: throw GatewayFailure(502, "融合模型渠道解析失败：${channel.prefix}$base")
+        return resolved.copy(requestId = spec.requestId, thinking = spec.thinking ?: resolved.thinking)
+    }
 
     private fun target(path: String): MatchResult? = GatewayRoutePath.parseGeminiAction(path)
 
@@ -385,10 +429,19 @@ class LocalGateway(
                 val name = target?.groupValues?.get(1)
                     ?: request["model"].text?.takeIf(String::isNotBlank)
                     ?: "pg-${Playground.BOOTSTRAP_MODEL}"
-                val delivery = requestedDelivery ?: if (request["stream"].boolean == true) Delivery.SSE else Delivery.ONE
+                val streamRequested = request["stream"].boolean == true ||
+                    request["stream"].text.equals("true", ignoreCase = true)
+                val delivery = requestedDelivery ?: if (streamRequested) Delivery.SSE else Delivery.ONE
                 val safeName = diagnosticField(name, 256)
                 trace.update { it.copy(model = safeName, delivery = delivery.label) }
-                val spec = resolveModel(name, catalog)
+                val spec = resolveModel(name, catalog).let { resolved ->
+                    when {
+                        resolved.model.prefix == FusionModels.PREFIX -> fusionSpec(catalog, resolved)
+                        resolved.model.prefix.isEmpty() && catalog.bareFusion &&
+                            catalog.bareEntries.any { it.model.name == resolved.model.name } -> bareSpec(catalog, resolved)
+                        else -> resolved
+                    }
+                }
                 val vSpec = if (isVertexModel(spec)) spec else null
                 val rSpec = if (isRobinModel(spec)) spec else null
                 val aiSpec = if (isGeminiApiModel(spec)) spec else null
@@ -507,6 +560,9 @@ class LocalGateway(
                     if (estimate != null) trace.update { it.copy(estimatedUsd = estimate) }
                 }
                 trace.finish(end, code, errorMessage, captureId, response?.groundingSources ?: 0)
+                if (end != InvocationStatus.SUCCESS) {
+                    runCatching { errors?.record(ErrorEntry.from(trace.record)) }
+                }
                 if (end != InvocationStatus.SUCCESS) logs.log("Request", "[${trace.record.id.take(6)}] HTTP $code $errorMessage", LogLevel.WARN)
             }
         }
@@ -600,9 +656,13 @@ class LocalGateway(
                                     disarmDisconnect()
                                 }
                                 write(event)
-                                if (terminal && !terminalDelivered) {
+                                if (terminal) {
                                     terminalDelivered = true
                                     trace.event("终局帧已送达", "不再等待上游断开，直接收尾")
+                                    // Re-arm immediately so a client that stops right after the terminal frame still cancels
+                                    // any trailing work (usage chunk / [DONE] / captures) while preserving the 200 result.
+                                    armDisconnect()
+                                    ensureLive(id)
                                 }
                             }
                             if (committedEarly) {

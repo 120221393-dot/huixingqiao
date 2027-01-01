@@ -607,7 +607,7 @@ class VertexClient(
                     markRouteSuccess(route)
                     // The upstream SSE endpoint is used for every request: non-stream clients get the
                     // chunks aggregated by ResponseConversion, and a stalled route fails over quickly.
-                    if (!readStream(call, response, trace, sink, idleTimeout)) throw IOException("上游返回空流")
+                    if (!withCallCancellation(call) { readStream(call, response, trace, sink, idleTimeout) }) throw IOException("上游返回空流")
                     return
                 }
             } catch (cancelled: CancellationException) {

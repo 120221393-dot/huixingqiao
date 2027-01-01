@@ -16,7 +16,7 @@
 
 汇星桥把手机变成一台本地大模型网关：把多个 Gemini 渠道汇总成统一的 OpenAI / Gemini 兼容接口，供酒馆（SillyTavern）等客户端调用。
 
-> 本仓库仅维护 **Android** 版本；基于 [GGGateway](https://github.com/GoldenglowMeow/GGGateway)（AGPL-3.0）修改，iOS 部分已移除。
+> 本仓库以 **Android** 版本为主；另在 `feat/desktop` 分支提供 Windows 桌面版（`desktop/`，Compose Desktop + sing-box TUN 代理，详见 [desktop/README.md](desktop/README.md)）。基于 [GGGateway](https://github.com/GoldenglowMeow/GGGateway)（AGPL-3.0）修改，iOS 部分已移除。
 
 ## 下载安装
 
@@ -34,6 +34,8 @@
 | Gemini API 免费 Key | `ai-` | AI Studio API Key（`AIza.` 开头），内置 RPM / TPM / RPD 限额，多 Key 轮询与冷却 |
 
 - 本地 OpenAI 兼容接口：`http://127.0.0.1:18080/v1`；另提供 `/v1beta/` Gemini 原生接口
+- **融合模式**（App：设置 → 服务与接入；桌面版：概览页开关）：开启后把不同渠道的同名模型合并为 `fusion-<模型>` 虚拟模型，每次请求由后台在可用渠道中随机挑选一个调用，原渠道模型继续可用
+- **同模型渠道融合（无前缀）**（App：设置 → 服务与接入）：开启后客户端从 `/v1/models` 拉取的模型不带渠道前缀，每个模型只列一次，请求到达时由后台在提供该模型的渠道（`pg-` / `ver-` / `rb-` / `ai-`）中随机挑选一个调用；带前缀的模型 ID 仍可继续使用
 - 内置 sing-box 代理（Clash 订阅，支持保存多个订阅并随时「切换使用」，同一时刻只启用其中一个），前台服务保活与悬浮球
 - 调用记录、模型目录、模型详情、用量与额度状态
 
@@ -63,6 +65,7 @@
 
 ```text
 Android/       Android 工程（Kotlin + Jetpack Compose；app 界面 + gateway 引擎）
+desktop/       桌面版（Windows · Compose Desktop，复用 Android/gateway 引擎 + sing-box TUN 代理）
 shared/        共享资源（应用图标、Playground 网页挂钩脚本、站点 Key）
 release-kit/   一键发版脚本（创建 Release 并上传 APK）
 LICENSE        GNU AGPL-3.0

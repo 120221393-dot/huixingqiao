@@ -1,7 +1,11 @@
 package com.gggateway.gateway
 
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import okhttp3.Call
 import okhttp3.Response
 import kotlin.coroutines.EmptyCoroutineContext
@@ -40,4 +44,24 @@ internal fun closeResponseOffMain(response: Response) {
     cleanupDispatcher.dispatch(EmptyCoroutineContext, Runnable {
         runCatching { response.close() }
     })
+}
+
+/**
+ * Runs [block] while watching the calling coroutine: when it is cancelled (for example because the
+ * local client disconnected), the OkHttp [call] is cancelled too so a blocking body read unblocks
+ * immediately instead of lingering until the next upstream byte or the idle timeout fires.
+ */
+internal suspend fun <T> withCallCancellation(call: Call, block: suspend () -> T): T = coroutineScope {
+    val watcher = launch(cleanupDispatcher, start = CoroutineStart.UNDISPATCHED) {
+        try {
+            awaitCancellation()
+        } finally {
+            runCatching { call.cancel() }
+        }
+    }
+    try {
+        block()
+    } finally {
+        watcher.cancel()
+    }
 }

@@ -176,6 +176,7 @@ internal sealed interface Page {
     data object SettingsInvocations : Page { override val title = "调用记录" }
     data object SettingsLogs : Page { override val title = "运行日志" }
     data object SettingsCaptures : Page { override val title = "请求与响应" }
+    data object SettingsErrors : Page { override val title = "错误中心" }
     data object SettingsAbout : Page { override val title = "关于" }
     data object QuotaSettings : Page { override val title = "配额上限" }
     data object VertexKeys : Page { override val title = "Vertex Express 渠道" }
@@ -449,7 +450,7 @@ private fun BridgeApp(runtime: BridgeRuntime, nav: BridgeNavigation) {
                         },
                         actions = {
                             when (val page = nav.page) {
-                                Page.Models -> CatalogToolbar(catalogAccounts, phase, extraModels)
+                                Page.Models -> CatalogToolbar(catalogAccounts, phase, extraModels, fusion = settings.config.fusionMode, bareFusion = settings.config.bareFusionMode)
                                 Page.Key -> KeyEditorToolbar(runtime, nav, settings.config)
                                 Page.CloudflareTunnel -> CloudflareTunnelToolbar(runtime, nav)
                                 is Page.Invocation -> IconButton(onClick = {
@@ -492,8 +493,8 @@ private fun BridgeApp(runtime: BridgeRuntime, nav: BridgeNavigation) {
             ) { padding ->
                 Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
                     when (val page = nav.page) {
-                        Page.Models -> ModelDirectory(runtime, nav, catalogAccounts, phase, toggle, extraModels)
-                        is Page.Model -> ModelDetail(catalogAccounts, page.id, extraModels)
+                        Page.Models -> ModelDirectory(runtime, nav, catalogAccounts, phase, toggle, extraModels, fusion = settings.config.fusionMode, bareFusion = settings.config.bareFusionMode)
+                        is Page.Model -> ModelDetail(catalogAccounts, page.id, extraModels, fusion = settings.config.fusionMode, bareFusion = settings.config.bareFusionMode)
                         Page.Add -> AddAccountScreen(runtime, nav, settings.accounts.size)
                         is Page.Login -> LoginScreen(runtime, nav, page)
                         is Page.Import -> CookieScreen(runtime, nav, page)
@@ -509,6 +510,7 @@ private fun BridgeApp(runtime: BridgeRuntime, nav: BridgeNavigation) {
                         Page.SettingsInvocations -> SettingsInvocationsScreen(runtime, settings.config)
                         Page.SettingsLogs -> SettingsLogsScreen(runtime, nav, settings.config)
                         Page.SettingsCaptures -> SettingsCapturesScreen(runtime, settings.config)
+                        Page.SettingsErrors -> SettingsErrorsScreen(runtime, nav)
                         Page.SettingsAbout -> SettingsAboutScreen(runtime)
                         Page.QuotaSettings -> QuotaSettingsScreen(runtime, nav, catalogAccounts)
                         is Page.QuotaEdit -> QuotaEditScreen(runtime, nav, page)
