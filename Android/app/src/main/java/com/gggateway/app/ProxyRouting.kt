@@ -190,6 +190,10 @@ internal object ProxyRuleConfig {
     private fun isDirectName(name: String): Boolean =
         name.equals("DIRECT", ignoreCase = true) || name.equals("PASS", ignoreCase = true)
 
+    /** 订阅里的信息假节点（剩余流量/到期/官网提示），不参与自动择优测速。 */
+    private fun isInfoNodeName(name: String): Boolean =
+        listOf("剩余流量", "套餐到期", "到期时间", "官网", "建议：", "建议:", "流量重置", "距离下次").any { it in name }
+
     fun build(sub: ProxySubscriptionContent, defaultTag: String?, geoipPath: String?): String {
         val nodes = sub.nodes
         require(nodes.isNotEmpty()) { "没有可用的代理节点" }
@@ -270,7 +274,10 @@ internal object ProxyRuleConfig {
                     member in groupByName && classify(member) == "proxy" -> if (member !in members) members += member
                 }
             }
-            if (members.isEmpty()) members += nodes.map { it.tag }
+            if (group.type == "url-test" || group.type == "fallback" || group.type == "load-balance") {
+                members.removeAll { isInfoNodeName(it) }
+            }
+            if (members.isEmpty()) members += nodes.map { it.tag }.filterNot { isInfoNodeName(it) }
             if (members.isEmpty()) continue
             val type = if (group.type == "url-test" || group.type == "fallback" || group.type == "load-balance") "urltest" else "selector"
             val obj = JSONObject().put("type", type).put("tag", group.name).put("outbounds", JSONArray(members))
@@ -287,10 +294,11 @@ internal object ProxyRuleConfig {
                 // sing-box 要求 urltest 的 interval <= idle_timeout；订阅里常见 86400s（24h），
                 // 直接写入会被内核拒绝启动（interval must be less or equal than idle_timeout）。
                 // 这里把探测间隔限制在 1~10 分钟，并显式给出 30 分钟 idle_timeout。
-                val seconds = (group.intervalSeconds.takeIf { it > 0 } ?: 180).coerceIn(60, 600)
+                // 自动择优要跟得上节点质量变化：间隔压到最多 3 分钟，变卡更快切换。
+                val seconds = (group.intervalSeconds.takeIf { it > 0 } ?: 180).coerceIn(60, 180)
                 obj.put("interval", "${seconds}s")
                 obj.put("idle_timeout", "30m")
-                if (group.tolerance > 0) obj.put("tolerance", group.tolerance)
+                obj.put("tolerance", if (group.tolerance > 0) group.tolerance else 50)
             }
             groupOutbounds.put(obj)
             proxyGroupTags += group.name

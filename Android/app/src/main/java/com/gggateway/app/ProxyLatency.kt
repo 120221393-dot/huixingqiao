@@ -150,6 +150,9 @@ internal object ProxyLatency {
         var measured: Int? = null
         try {
             for (probe in PROBE_URLS) {
+                // 同一探测地址测 3 次取中位数，去掉冷启动握手和偶发抖动。
+                val samples = mutableListOf<Int>()
+                repeat(3) {
                 val elapsed = runCatching {
                     val connection = (URL(probe).openConnection() as HttpURLConnection).apply {
                         connectTimeout = CONNECT_TIMEOUT_MS
@@ -166,8 +169,10 @@ internal object ProxyLatency {
                     if (code in 200..399) ((System.nanoTime() - started) / 1_000_000L).toInt()
                     else null
                 }.getOrNull()
-                if (elapsed != null) {
-                    measured = elapsed
+                if (elapsed != null) samples += elapsed
+                }
+                if (samples.isNotEmpty()) {
+                    measured = samples.sorted()[samples.size / 2]
                     break
                 }
             }
