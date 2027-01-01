@@ -594,20 +594,15 @@ class LocalGateway(
                             }
                             suspend fun writeStreamEvent(event: OutputEvent) {
                                 val terminal = delivery == Delivery.SSE && event.isTerminal(protocol)
-                                val watchRemainingUpstream = terminal && protocol == ApiProtocol.GEMINI
                                 if (terminal) {
                                     // Pause callback strictly across the terminal flush so a loopback close cannot race before terminalDelivered is set.
                                     ensureLive(id)
                                     disarmDisconnect()
                                 }
                                 write(event)
-                                if (terminal) {
+                                if (terminal && !terminalDelivered) {
                                     terminalDelivered = true
-                                    if (watchRemainingUpstream) {
-                                        // Re-arm immediately so a hanging upstream still cancels on peer close while preserving 200.
-                                        armDisconnect()
-                                        ensureLive(id)
-                                    }
+                                    trace.event("终局帧已送达", "不再等待上游断开，直接收尾")
                                 }
                             }
                             if (committedEarly) {
@@ -616,7 +611,7 @@ class LocalGateway(
                             }
                             if (first != null || committedEarly) {
                                 first?.event?.let { writeStreamEvent(it) }
-                                while (true) {
+                                while (!terminalDelivered) {
                                     // Pre-header keepalive pulses ONLY until the first real event arrives (`!any`);
                                     // once real output starts, mid-stream heartbeats are governed strictly by `config.sseKeepalive`.
                                     val waitingFirstEvent = committedEarly && !any
@@ -644,6 +639,18 @@ class LocalGateway(
                                     message.failure?.let { failure = it }
                                     message.event?.let { writeStreamEvent(it) }
                                 }
+                                if (terminalDelivered) {
+                                    // The finish chunk is followed immediately by the usage chunk
+                                    // (choices: []) from the same terminal frame. Drain whatever
+                                    // the producer already queued, with a short grace for it to
+                                    // finish, instead of waiting for a hanging upstream to close.
+                                    withTimeoutOrNull(150) {
+                                        while (true) {
+                                            val message = messages.receiveCatching().getOrNull() ?: break
+                                            message.event?.let { writeStreamEvent(it) }
+                                        }
+                                    }
+                                }
                             }
                             disarmDisconnect()
                             ensureLive(id)
@@ -665,6 +672,7 @@ class LocalGateway(
                                 if (error == null) terminalDelivered = true
                             } else if (protocol == ApiProtocol.OPENAI) {
                                 framing("data: [DONE]\n\n")
+                                trace.event("收尾已发送", "data: [DONE]")
                             }
                         }
                     }

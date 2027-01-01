@@ -128,6 +128,7 @@ internal class ResponseConversion(
     private val toolProofs = linkedMapOf<String, String>()
     private var toolCount = 0
     private var started = false
+    private var openAiFinished = false
     private var geminiStarted = false
     private var hasText = false
 
@@ -168,27 +169,36 @@ internal class ResponseConversion(
                     emit(OutputEvent(chunk.copy(parts = parts, grounding = null, usage = frameUsage).gemini(newGrounding)))
                 }
             }
-            else -> for (part in parts) openAIPart(part, emit)
+            else -> {
+                for (part in parts) openAIPart(part, emit)
+                // Terminal frame: send finish_reason + usage now instead of waiting for the
+                // upstream connection to close. Some upstreams hold the socket open long after
+                // the final frame, which left streaming clients spinning with the full answer
+                // already in the gateway record. Continuation rounds hide their finish marker
+                // upstream of here, so a non-null finish is genuinely terminal.
+                if (chunk.finish != null || chunk.promptBlocked) emitOpenAiFinish(emit)
+            }
         }
     }
 
     suspend fun finish(emit: suspend (OutputEvent) -> Unit) {
-        if (stream) when (protocol) {
-            ApiProtocol.GEMINI -> Unit
-            else -> {
-                startOpenAI(emit)
-                val citations = if (includeGrounding && citationsBuffer?.overflow == false) {
-                    annotations(grounding.json(), citationsBuffer.result())
-                } else emptyList()
-                if (citations.isNotEmpty()) emit(OutputEvent(openAIChunk(objectOf("annotations" to JsonArray(citations)))))
-                if (!hasText && toolCount == 0 && !visibleFinishMessage.isNullOrBlank()) {
-                    emit(OutputEvent(openAIChunk(objectOf("content" to value(visibleFinishMessage)))))
-                }
-                emit(OutputEvent(openAIChunk(JsonObject(emptyMap()), openAIStop())))
-                if (includeUsage && usage != null) emit(OutputEvent(objectOf(*openAIFields("chat.completion.chunk"),
-                    "choices" to JsonArray(emptyList()), "usage" to openAIUsage(usage))))
-            }
+        if (stream && protocol != ApiProtocol.GEMINI) emitOpenAiFinish(emit)
+    }
+
+    private suspend fun emitOpenAiFinish(emit: suspend (OutputEvent) -> Unit) {
+        if (openAiFinished) return
+        openAiFinished = true
+        startOpenAI(emit)
+        val citations = if (includeGrounding && citationsBuffer?.overflow == false) {
+            annotations(grounding.json(), citationsBuffer.result())
+        } else emptyList()
+        if (citations.isNotEmpty()) emit(OutputEvent(openAIChunk(objectOf("annotations" to JsonArray(citations)))))
+        if (!hasText && toolCount == 0 && !visibleFinishMessage.isNullOrBlank()) {
+            emit(OutputEvent(openAIChunk(objectOf("content" to value(visibleFinishMessage)))))
         }
+        emit(OutputEvent(openAIChunk(JsonObject(emptyMap()), openAIStop())))
+        if (includeUsage && usage != null) emit(OutputEvent(objectOf(*openAIFields("chat.completion.chunk"),
+            "choices" to JsonArray(emptyList()), "usage" to openAIUsage(usage))))
     }
 
     fun commitSignatures() = toolProofs.forEach { (id, signature) -> signatures.put(spec.model.name, id, signature) }

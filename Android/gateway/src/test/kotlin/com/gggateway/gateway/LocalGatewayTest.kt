@@ -997,6 +997,69 @@ class LocalGatewayTest {
         }
     }
 
+    @Test fun openAiClientGetsDonePromptlyWhenUpstreamHangsAfterTerminalFrame() = runBlocking {
+        // Upstream sends the terminal STOP frame, then holds the connection open without EOF.
+        // The OpenAI client stays connected and must still receive finish_reason + [DONE]
+        // promptly instead of spinning until the upstream finally closes.
+        val releaseUpstreamEof = CountDownLatch(1)
+        try {
+            fixture(
+                listOf(Account(label = "openai-stop-hang", signedIn = true)),
+                onGenerationExchange = { exchange ->
+                    exchange.sendResponseHeaders(200, 0)
+                    runCatching {
+                        val out = exchange.responseBody
+                        val terminalFrame = ")]}'\n[[" + frame("short reply", 1, Usage(5, 3, 0, 0, 0, 8)).toString()
+                        out.write(terminalFrame.toByteArray())
+                        out.flush()
+                        releaseUpstreamEof.await(10, TimeUnit.SECONDS)
+                        out.write("]]".toByteArray())
+                        out.flush()
+                        out.close()
+                    }
+                    true
+                },
+            ) { service ->
+                val body = """{"model":"pg-gemini-4-neon","messages":[{"role":"user","content":"hi"}],"stream":true}"""
+                Socket("127.0.0.1", service.port).use { peer ->
+                    peer.soTimeout = 5_000
+                    service.sendRaw(
+                        peer,
+                        "POST",
+                        "/v1/chat/completions",
+                        listOf("Content-Type: application/json", "Content-Length: ${body.length}", "Connection: close"),
+                        body,
+                    )
+                    val reader = peer.getInputStream().bufferedReader()
+                    var sawContent = false
+                    var sawStop = false
+                    var sawDone = false
+                    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4)
+                    while (!sawDone && System.nanoTime() < deadline) {
+                        val line = reader.readLine() ?: break
+                        if ("short reply" in line) sawContent = true
+                        if ("\"finish_reason\":\"stop\"" in line) sawStop = true
+                        if (line == "data: [DONE]") sawDone = true
+                    }
+                    assertTrue(sawContent, "Expected content delta before terminal frame")
+                    assertTrue(sawStop, "Expected finish_reason stop without waiting for upstream EOF")
+                    assertTrue(sawDone, "Expected [DONE] without waiting for upstream EOF")
+                }
+                val settled = withTimeout(2_000) {
+                    service.invocations.visible.first {
+                        it.isNotEmpty() && it.values.none { row -> row.status == InvocationStatus.ACTIVE }
+                    }
+                }
+                val record = settled.values.single()
+                assertEquals(200, record.httpStatus, "Unexpected error=${record.error}")
+                assertEquals(InvocationStatus.SUCCESS, record.status)
+                releaseUpstreamEof.countDown()
+            }
+        } finally {
+            releaseUpstreamEof.countDown()
+        }
+    }
+
     @Test fun logsIncludeTierFailureAndInterruptedGenerationWithMatchingRequestId() = runBlocking {
         val account = Account(label = "diagnostic", signedIn = true, tier = AccountTier.ULTRA)
         fixture(

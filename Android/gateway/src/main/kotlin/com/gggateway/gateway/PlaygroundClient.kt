@@ -1,8 +1,11 @@
 package com.gggateway.gateway
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -80,6 +83,8 @@ class PlaygroundClient(
     private class ActiveCall(val accountId: String) {
         @Volatile var accountCancelled = false
         @Volatile var transportFailed = false
+        /** We cancelled the call ourselves after the terminal frame plus a short grace drain. */
+        @Volatile var terminalGraceCancel = false
     }
 
     private class AccountUnavailable : Exception()
@@ -360,6 +365,8 @@ class PlaygroundClient(
                         if (continuation != null && continuation.number > 1) trace.continued(continuation.number, continuation.roundLimit)
                         val raw = capture?.let { CaptureBuffer() }
                         val round = OutputRound(continuation, responseId)
+                        var terminalGraceExpired = false
+                        var graceJob: Job? = null
                         try {
                             val material = signer.material(account)
                             val body = JsonArray(request)
@@ -399,10 +406,31 @@ class PlaygroundClient(
                                         trace.observe(outgoing)
                                         capture?.upstreamChunk(outgoing.gemini())
                                         emit(outgoing)
+                                        if (outgoing.finish != null && graceJob == null) {
+                                            // Terminal frame received (continuation rounds hide their
+                                            // finish marker). Give the upstream a short grace period to
+                                            // send trailing frames / close, then cancel instead of
+                                            // waiting for EOF, which can hang for minutes and leaves
+                                            // non-streaming clients with nothing.
+                                            // Detached scope: a child job would make withContext wait
+                                            // out the full grace period even on a clean EOF.
+                                            val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+                                            graceJob = scope.launch {
+                                                delay(TERMINAL_GRACE_MS)
+                                                terminalGraceExpired = true
+                                                active[call]?.terminalGraceCancel = true
+                                                cancelCallOffMain(call)
+                                            }
+                                        }
                                     }
                                 }
                             }
+                        } catch (error: Exception) {
+                            if (error is CancellationException || !terminalGraceExpired) throw error
+                            // Our own grace cancel after the terminal frame: the answer is complete.
+                            logs.log("Upstream", "终局帧后上游未断开，已在 ${TERMINAL_GRACE_MS}ms 后主动取消连接", LogLevel.DEBUG)
                         } finally {
+                            graceJob?.cancel()
                             if (raw != null) capture.round(continuation?.number ?: 1, JsonArray(request), raw)
                         }
                         responseId = round.responseId
@@ -654,6 +682,7 @@ class PlaygroundClient(
         } catch (error: Exception) {
             if (error !is CancellationException && activeCall.accountCancelled) throw AccountUnavailable()
             if (error !is CancellationException && currentCoroutineContext().isActive &&
+                !activeCall.terminalGraceCancel &&
                 error !is ClientDisconnected && error !is AccountUnavailable &&
                 error !is GatewayFailure && error !is RegionPaused
             ) {
@@ -702,6 +731,8 @@ class PlaygroundClient(
     }
 
     private companion object {
+        /** 终局帧已送达后等待上游主动断开的宽限期，超时主动取消连接。 */
+        const val TERMINAL_GRACE_MS = 3_000L
         val COOLDOWN_TIME_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.ROOT)
         val COOLDOWN_DATE_TIME_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("M/d HH:mm", Locale.ROOT)
         val CONTINUATION_REJECTION_HINTS = listOf("continue_output", "continueoutput", "continue output",

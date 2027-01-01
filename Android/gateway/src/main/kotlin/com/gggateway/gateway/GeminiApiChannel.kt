@@ -223,6 +223,8 @@ class GeminiApiClient(
         .writeTimeout(60, TimeUnit.SECONDS)
         // 读超时只作兜底：空闲判定由 readStream 的滑动看门狗按设置值执行（可调，最长 600s）。
         .readTimeout(STREAM_READ_BACKSTOP_SECONDS, TimeUnit.SECONDS)
+        // HTTP/2 keepalive while waiting for the first chunk (see VertexChannel).
+        .pingInterval(25, TimeUnit.SECONDS)
         .build()
 
     fun keys(): List<GeminiApiKey> = state.snapshot.geminiApiKeys.filter { it.key.isNotBlank() }
@@ -497,6 +499,10 @@ class GeminiApiClient(
                     if (total > 0L) lastTotal = total
                     trace.observe(chunk)
                     emit(chunk)
+                    if (chunk.finish != null || chunk.promptBlocked) {
+                        runCatching { call.cancel() }
+                        break
+                    }
                 }
                 if (idleTimedOut.get()) throw SocketTimeoutException("idle timeout")
                 if (!sawChunk) -1L else lastTotal

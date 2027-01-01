@@ -27,8 +27,8 @@ android {
         applicationId = "com.huixingqiao.app"
         minSdk = 29
         targetSdk = 36
-        versionCode = 72
-        versionName = "0.3.59"
+        versionCode = 73
+        versionName = "0.3.60"
         resValue("string", "gg_release_repository", releaseRepository.get())
     }
 

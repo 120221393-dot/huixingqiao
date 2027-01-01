@@ -368,6 +368,10 @@ class VertexClient(
         // Fallback socket read timeout; the authoritative idle timer is the sliding
         // "no new content" watchdog inside readStream (resets on every emitted chunk, configured in settings).
         .readTimeout(STREAM_READ_BACKSTOP_SECONDS, TimeUnit.SECONDS)
+        // HTTP/2 keepalive: long thinking before the first chunk leaves the stream idle, and
+        // Google's front end / proxy nodes reset idle streams after ~100s (stream was reset:
+        // CANCEL). Pings keep the connection visibly alive while waiting.
+        .pingInterval(25, TimeUnit.SECONDS)
         .build()
 
     /** Configured keys (non-blank), newest last. */
@@ -540,6 +544,9 @@ class VertexClient(
         val idleTimeout = streamIdleTimeoutSeconds ?: config.streamIdleTimeoutSeconds.toLong()
         val routes = routes(keys, allKeys, base, System.currentTimeMillis())
         val attempts = minOf(routes.size, VERTEX_MAX_ROUTES_PER_REQUEST)
+        val routeQueue = routes.toMutableList()
+        val requestStartedAt = System.currentTimeMillis()
+        var longWaitFailures = 0
         var lastFailure: GatewayFailure? = null
         var activeKeyId: String? = null
         var emittedAny = false
@@ -547,9 +554,12 @@ class VertexClient(
             emittedAny = true
             emit(chunk)
         }
-        for (i in 0 until attempts) {
+        var attemptIndex = 0
+        while (routeQueue.isNotEmpty() && attemptIndex < attempts) {
+            val i = attemptIndex++
             currentCoroutineContext().ensureActive()
-            val route = routes[i]
+            val route = routeQueue.removeAt(0)
+            val attemptStartedAt = System.currentTimeMillis()
             val now = System.currentTimeMillis()
             // A 401/403 blocks the whole key for a while; skip its remaining region routes.
             if (route.keyRt.cooldownUntil > now) continue
@@ -616,13 +626,43 @@ class VertexClient(
             } catch (error: IOException) {
                 currentCoroutineContext().ensureActive()
                 if (emittedAny) throw GatewayFailure(502, "Vertex 上游连接中断：${streamInterruptedText(error, idleTimeout)}")
+                val waitedMs = System.currentTimeMillis() - attemptStartedAt
+                val detail = friendlyConnectionError(error)
                 markRouteRetryable(route, System.currentTimeMillis(), 15_000L, error.toString())
-                trace.attemptFailed(route.keyLabel, "连接失败 · ${error.message.orEmpty().takeUtf16Safe(120)}")
-                logs.log("Vertex", "${route.region} · ${route.keyLabel} 连接失败：${error.message ?: error.javaClass.simpleName}", LogLevel.WARN)
-                lastFailure = GatewayFailure(502, "Vertex 上游连接失败：${error.message ?: error.javaClass.simpleName}")
+                trace.attemptFailed(route.keyLabel, "连接失败 · ${detail.takeUtf16Safe(160)}")
+                logs.log("Vertex", "${route.region} · ${route.keyLabel} 连接失败（等待 ${waitedMs / 1000}s）：${error.message ?: error.javaClass.simpleName}", LogLevel.WARN)
+                lastFailure = GatewayFailure(502, "Vertex 上游连接失败：$detail")
+                if (waitedMs >= LONG_WAIT_FAILURE_MS) {
+                    longWaitFailures++
+                    val totalWaitedMs = System.currentTimeMillis() - requestStartedAt
+                    // A route that produced nothing for a long stretch means the model/region is
+                    // queued, not that this key is bad. Resending the same request key after key
+                    // only multiplies the wait (observed: 5 keys, ~300s, still nothing). Allow at
+                    // most one more long attempt, preferring a different region, then fail fast
+                    // with a clear reason.
+                    if (longWaitFailures >= 2 || totalWaitedMs >= TOTAL_WAIT_BUDGET_MS) {
+                        throw GatewayFailure(502,
+                            "Vertex 上游长时间无响应：已等待 ${totalWaitedMs / 1000} 秒、尝试 $attemptIndex 条路由仍无首字，" +
+                                "连接被上游/代理重置（${error.message.orEmpty().takeUtf16Safe(80)}）。" +
+                                "通常是该模型当前排队过久，可稍后重试或换一个模型/渠道。")
+                    }
+                    routeQueue.sortBy { if (it.region == route.region) 1 else 0 }
+                }
             }
         }
         throw lastFailure ?: GatewayFailure(502, "Vertex Express 上游请求失败")
+    }
+
+    /** Plain-language version of the raw OkHttp/HTTP2 error for records and clients. */
+    private fun friendlyConnectionError(error: IOException): String {
+        val message = error.message.orEmpty()
+        return when {
+            "stream was reset" in message ->
+                "等待上游响应时连接被重置（$message），通常是上游排队太久或代理节点回收了空闲连接"
+            error is SocketTimeoutException -> "等待上游响应超时（$message）"
+            message.isNotBlank() -> message
+            else -> error.javaClass.simpleName
+        }
     }
 
     /** Mid-stream failure text: a read timeout means "upstream went quiet", not "upstream is gone". */
@@ -669,6 +709,11 @@ class VertexClient(
                     lastContentAt.set(System.nanoTime())
                     trace.observe(chunk)
                     emit(chunk)
+                    // Terminal frame: finish now instead of waiting for the upstream to close.
+                    if (chunk.finish != null || chunk.promptBlocked) {
+                        runCatching { call.cancel() }
+                        break
+                    }
                 }
                 if (idleTimedOut.get()) throw SocketTimeoutException("idle timeout")
                 sawChunk
@@ -723,6 +768,12 @@ private const val VERTEX_RECOVERY_SUCCESSES = 8
 
 /** Upper bound of (key × region) routes tried inside one request. */
 private const val VERTEX_MAX_ROUTES_PER_REQUEST = 8
+
+/** A no-output attempt at least this long counts as a long wait (model/region queueing). */
+private const val LONG_WAIT_FAILURE_MS = 60_000L
+
+/** Total no-output wait budget across routes before failing fast instead of switching keys. */
+private const val TOTAL_WAIT_BUDGET_MS = 180_000L
 
 /** OkHttp 读超时兜底（秒）；真正的流空闲超时由看门狗按设置值执行。 */
 private const val STREAM_READ_BACKSTOP_SECONDS = 600L
